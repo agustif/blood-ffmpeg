@@ -1,0 +1,116 @@
+namespace media.remux
+
+/// Audio, video, alternative audio, alternative video, all in source order.
+priv fn selection_source() -> mp4read.TrackFile fails { mp4read.Error } {
+    let file = writer_source()?
+    let video = file.tracks[0].clone()
+    video.sound = false
+    file.tracks.push(move video)
+    for i in 0u64..2 {
+        let alt = file.tracks[i].clone()
+        alt.enabled = false
+        file.tracks.push(move alt)
+    }
+    file
+}
+
+test "stream maps preserve groups and track order, including disabled alternatives" {
+    let file = selection_source()?
+    assert select_tracks(file, ["0"])? == [0u64, 1, 2, 3]
+    assert select_tracks(file, ["0:v", "0:a"])? == [1u64, 3, 0, 2]
+    assert select_tracks(file, ["0:v:1", "0:2", "0:a:0", "0:1"])? == [3u64, 2, 0, 1]
+    assert select_tracks(file, ["0:a:1"])? == [2u64]
+    assert select_tracks(file, ["0:v:0"])? == [1u64]
+}
+
+test "default selection retains strict shape, order and enabled checks" {
+    let file = selection_source()?
+    assert (try select_tracks(file, [])) is .Err
+    file.tracks[2].enabled = true
+    file.tracks[3].enabled = true
+    assert (try select_tracks(file, [])) is .Err
+    file.tracks.truncate(3)
+    assert (try select_tracks(file, [])) is .Err
+    file.tracks.truncate(2)
+    assert select_tracks(file, [])? == [0u64, 1]
+    file.tracks[0].enabled = false
+    assert (try select_tracks(file, [])) is .Err
+    file.tracks.truncate(1)
+    file.tracks[0].enabled = true
+    assert (try select_tracks(file, [])) is .Err
+    assert select_tracks(file, ["0:a"])? == [0u64]
+    file.tracks[0].sound = false
+    assert select_tracks(file, [])? == [0u64]
+    assert (try select_tracks(file, ["0:a"])) is .Err
+    file.tracks.clear()
+    assert (try select_tracks(file, ["0"])) is .Err
+}
+
+test "invalid, missing, empty and overlapping selections are refused" {
+    let file = selection_source()?
+    for spec in ["", "1", "0:", "0::", "0:v:", "0:a:0:", "0:2:0", "0:1:2", "0:V", "0:s", "1:v",
+                 "0:+1", "0:-1", "0:v:1?", "0: 1", "0:1q", "0:4", "0:a:2", "0:v:2", "0:ß",
+                 "0:18446744073709551615", "0:18446744073709551616"] {
+        assert (try select_tracks(file, [spec.clone()])) is .Err
+    }
+    assert (try select_tracks(file, ["0:v", "0:1"])) is .Err
+    assert (try select_tracks(file, ["0:a:0", "0"])) is .Err
+    assert (try select_tracks(file, ["0:a", "0:v:2"])) is .Err
+    file.tracks[1].spans.clear()
+    assert (try select_tracks(file, ["0:v"])) is .Err
+    assert select_tracks(file, ["0:v:1"])? == [3u64]
+}
+
+test "unsupported auxiliary tracks forbid ambiguous maps but allow typed selection" {
+    let file = selection_source()?
+    file.tracks.truncate(2)
+    file.chapters.push(mp4read.TrackChapter { at: 0, title: [] })
+    assert select_tracks(file, [])? == [0u64, 1]
+    assert select_tracks(file, ["0"])? == [0u64, 1]
+    assert select_tracks(file, ["0:0"])? == [0u64]
+    file.chapters.clear()
+    let sub = file.tracks[1].clone()
+    sub.handler = b"sbtl".to_vec()
+    file.others.push(move sub)
+    assert (try select_tracks(file, [])) is .Err
+    assert (try select_tracks(file, ["0"])) is .Err
+    assert (try select_tracks(file, ["0:0"])) is .Err
+    assert select_tracks(file, ["0:v:0", "0:a"])? == [1u64, 0]
+}
+
+test "Matroska permits exactly 64 selected tracks and refuses 65" {
+    let file = writer_source()?
+    for i in 0u64..64 {
+        let track = file.tracks[i].clone()
+        file.tracks.push(move track)
+    }
+    assert (try select_tracks(file, ["0:a"])) is .Err
+    assert select_tracks(file, ["0:a:64"])? == [64u64]
+    file.tracks.truncate(64)
+    assert select_tracks(file, ["0"])?.len() == 64
+}
+
+test "joined tx3g tracks support all and typed maps while refusing absolute positions" {
+    let file = selection_source()?
+    file.tracks.truncate(2)
+    let sub = file.tracks[1].clone()
+    sub.handler = b"sbtl".to_vec()
+    sub.kind = b"tx3g".to_vec()
+    file.others.push(sub.clone())
+    file.others.push(move sub)
+    file.join()
+    assert (try select_tracks(file, [])) is .Err
+    assert (try select_tracks(file, ["0:0"])) is .Err
+    assert select_tracks(file, ["0"])? == [0u64, 1, 2, 3]
+    assert select_tracks(file, ["0:s"])? == [2u64, 3]
+    assert select_tracks(file, ["0:s:1", "0:a", "0:v"])? == [3u64, 0, 1]
+    assert (try select_tracks(file, ["0:s:2"])) is .Err
+    assert (try select_tracks(file, ["0:s:0", "0:s"])) is .Err
+    file.tracks[2].kind = b"wvtt".to_vec()
+    assert (try select_tracks(file, ["0"])) is .Err
+    assert (try select_tracks(file, ["0:s:0"])) is .Err
+    assert select_tracks(file, ["0:s:1"])? == [3u64]
+    file.tracks[2].handler = b"tmcd".to_vec()
+    assert (try select_tracks(file, ["0"])) is .Err
+    assert select_tracks(file, ["0:s:0"])? == [3u64]
+}

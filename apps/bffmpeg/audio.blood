@@ -1,0 +1,22 @@
+namespace bffmpeg
+
+priv fn container(path: str) -> media.lossless.AudioContainer fails { media.lossless.Error } {
+    if path.ends_with(".wav") { return .Wav }
+    if path.ends_with(".flac") { return .Flac }
+    fail media.lossless.Error { detail: "resampling requires .wav or .flac paths" }
+}
+
+fn audio_bytes(input: str, path: str, rate: Option<u64>) -> Vec<u8>
+    needs { std.sys.Fs } fails { media.lossless.Error, std.sys.IoError } {
+    let raw = std.sys.Fs.read_regular_bounded(input, media.lossless.INPUT_LIMIT)?
+    if rate is .Some(hz) {
+        return media.lossless.resample(raw, container(input)?, container(path)?, hz)?
+    }
+    if input.ends_with(".pcm") && path.ends_with(".flac") { return media.lossless.pcm_to_flac(raw)? }
+    if input.ends_with(".flac") && path.ends_with(".pcm") {
+        return media.lossless.flac_to_pcm(raw, media.lossless.INPUT_LIMIT)?
+    }
+    if input.ends_with(".wav") && path.ends_with(".flac") { return media.lossless.wav_to_flac(raw)? }
+    if input.ends_with(".flac") && path.ends_with(".wav") { return media.lossless.flac_to_wav(raw)? }
+    fail media.lossless.Error { detail: usage() }
+}

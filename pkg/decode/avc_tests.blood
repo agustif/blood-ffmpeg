@@ -1,0 +1,89 @@
+namespace media.decode
+
+/// Independently encoded 16×16 black IDR. libx264 ultrafast, Baseline, SEI removed.
+priv fn black_avc() -> mp4read.TrackFile fails { mp4read.Error } {
+    let setup: Vec<u8> = [
+        1, 0x42, 0xc0, 0x0a, 0xff, 0xe1, 0, 0x15, 0x67, 0x42, 0xc0, 0x0a, 0xda, 0x7b, 1, 0x10,
+        0, 0, 3, 0, 0x10, 0, 0, 3, 3, 0x20, 0xf1, 0x22, 0x6a, 1, 0, 4, 0x68, 0xce, 0x0f, 0xc8
+    ]
+    let entry = std.bytes.Bytes.zeroed(86)
+    entry.put_u32_be(0, 130)
+    entry.put_u32_be(4, 0x61766331)
+    entry.put_u16_be(32, 16)
+    entry.put_u16_be(34, 16)
+    entry.push_u32_be(44)
+    entry.push_bytes(b"avcC")
+    entry.push_bytes(setup)
+    let t = mp4read.TrackInfo {
+        sound: false, scale: 12800, language: 0, name: [], entry: entry.into_vec(), kind: b"avc1"
+        setup, setup_kind: b"avcC", rate: 0, channels: 0, pcm: .None, mask: 0, matrix: mp4read.identity_matrix()
+        shown_width: 16 << 16, shown_height: 16 << 16, enabled: true
+        spans: [mp4read.Span { at: 0, size: 14 }], deltas: [512], shifts: [], keys: []
+        wait: 0, start: 0, length: 512
+    }
+    mp4read.track_held(move t, [0, 0, 0, 10, 0x65, 0x88, 0x84, 0x3a, 0x26, 0x28, 0, 9, 2, 0xe0])?
+}
+
+test "AVC decoder produces exact limited-range black YUV420P" {
+    provide { std.sys.MemFs } {
+        let output = std.sys.Fs.open("/black", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move output)
+        decode_video(black_avc()?, output)?
+        let image = std.sys.Fs.read("/black")?
+        assert image.len() == 384
+        for i in 0..image.len() { assert image[i] == (if i < 256 { 16u8 } else { 128u8 }) }
+    }
+}
+
+test "AVC preflight and compressed packet errors leave the first frame unwritten" {
+    provide { std.sys.MemFs } {
+        let output = std.sys.Fs.open("/bad", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move output)
+        let file = black_avc()?
+        file.tracks[0].enabled = false
+        assert try { decode_video(file, output)?; false } catch { Error { .. } => true, _ => ? }
+        file.tracks[0].enabled = true
+        let extra = file.tracks[0].clone()
+        file.tracks.push(move extra)
+        assert try { decode_video(file, output)?; false } catch { Error { .. } => true, _ => ? }
+        file.tracks.truncate(1)
+        file.tracks[0].spans[0].size = 13
+        assert try { decode_video(file, output)?; false } catch { Error { .. } => true, _ => ? }
+        assert std.sys.Fs.size(output)? == 0
+    }
+}
+
+test "AVC reorder slots follow integer PTS and reject ties, hidden frames and oversized packets" {
+    let file = black_avc()?
+    let t = file.tracks[0].clone()
+    t.spans = [mp4read.Span { at: i, size: 1 } for i in 0u64..4]
+    t.deltas = [512, 512, 512, 512]
+    t.shifts = [1024, 2048, 512, 512]
+    t.start = 1024
+    t.length = 2048
+    let expected: Vec<u64> = [0, 3, 1, 2]
+    assert avc_slots(t)? == expected
+    t.start += 1
+    assert (try avc_slots(t)) is .Err
+    t.start -= 1
+    t.shifts[1] = 512
+    assert (try avc_slots(t)) is .Err
+    t.shifts[1] = 2048
+    t.spans[0].size = AVC_MAX_PACKET + 1
+    assert (try avc_slots(t)) is .Err
+}
+
+test "reference plane bound counts broad u16 storage and rejects zero-duration samples" {
+    let file = black_avc()?
+    let config = avc_config(file.tracks[0])?
+    config.coded_w = 4096
+    config.coded_h = 4096
+    config.max_refs = 4
+    assert config.plain() && planes_fit(config)
+    config.chroma_offset2 = config.chroma_offset + 1
+    assert !config.plain() && !planes_fit(config)
+    config.max_refs = 1
+    assert planes_fit(config)
+    file.tracks[0].deltas[0] = 0
+    assert (try avc_slots(file.tracks[0])) is .Err
+}

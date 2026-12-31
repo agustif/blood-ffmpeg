@@ -1,0 +1,14 @@
+Package {
+    name: "bffmpeg"
+    version: "0.1.0"
+    entry: "bffmpeg.main"
+    caps: [.Env, .Fs, .Stdio, .Process, .Scheduler]
+    deps: [
+        Dep { name: "media.pipeline", caps: [.Fs, .Scheduler] }
+        Dep { name: "media.picture", caps: [.Fs] }
+        Dep { name: "media" }
+        Dep { name: "media.lossless", caps: [.Fs] }
+        Dep { name: "media.remux", caps: [.Fs] }
+        Dep { name: "media.decode", caps: [.Fs, .Scheduler] }
+    ]
+}

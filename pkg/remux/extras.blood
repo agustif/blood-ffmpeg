@@ -1,0 +1,78 @@
+namespace media.remux
+
+/// Adapted from Bloodmpeg 3921a51 app/cuts_tags.blood and app/tags.blood.
+/// Three-letter names follow the single byte 0xA9. The source encoder did not write the new file.
+priv const TEXT_TAGS: [(str, str); 22] = [
+    ("nam", "TITLE"), ("ART", "ARTIST"), ("alb", "ALBUM"), ("day", "DATE"),
+    ("cmt", "COMMENT"), ("gen", "GENRE"), ("wrt", "COMPOSER"), ("lyr", "LYRICS"),
+    ("grp", "GROUPING"), ("aART", "ALBUM_ARTIST"), ("cprt", "COPYRIGHT"),
+    ("desc", "DESCRIPTION"), ("ldes", "SYNOPSIS"), ("tvsh", "SHOW"),
+    ("tven", "EPISODE_ID"), ("tvnn", "NETWORK"), ("aut", "AUTHOR"), ("cpy", "COPYRIGHT"),
+    ("mak", "MAKE"), ("mod", "MODEL"), ("xyz", "LOCATION"), ("key", "KEYWORDS"),
+]
+
+priv fn text_key(kind: [u8]) -> Option<str> {
+    if kind.len() != 4 { return .None }
+    let atom = if kind[0] == 0xa9 { kind[1..] } else { kind }
+    for (name, key) in TEXT_TAGS {
+        if std.bytes.eq(atom, name) { return .Some(key.clone()) }
+    }
+    .None
+}
+
+fn metadata_text(raw: [u8], label: str, limit: u64) -> str fails { Error } {
+    if raw.len() > limit || std.bytes.find_byte(raw, 0, raw.len(), 0) != raw.len() {
+        fail Error { detail: "MP4 $label exceeds $limit bytes or contains a NUL" }
+    }
+    try { std.text.from_utf8_slice(raw)? } catch {
+        std.Malformed { at } => fail Error { detail: "invalid UTF-8 in MP4 $label at byte $at" },
+    }
+}
+
+/// Bloodmpeg app/mkv_tracks_job.blood:376–426 keeps the last nonempty value per global name.
+/// Both the source key set and the number of destination tags are bounded by TEXT_TAGS.
+priv fn global_tags(tags: [mp4read.TrackTag], mut out: mkvwrite.Extras) fails { Error } {
+    for tag in tags {
+        if !tag.text || tag.value.is_empty() { continue }
+        let .Some(name) = text_key(tag.kind) else { continue }
+        let value = metadata_text(tag.value, name, 65536)?
+        if name == "TITLE" {
+            out.title = move value
+            continue
+        }
+        let slot: u64 = 0
+        while slot < out.tags.len() && out.tags[slot].name != name { slot += 1 }
+        if slot == out.tags.len() {
+            out.tags.push(mkvwrite.Tag { name: move name, value: move value })
+        } else {
+            out.tags[slot].value = move value
+        }
+    }
+}
+
+/// Nero and normalized QuickTime marks use 100 ns ticks. Close each interval at the next
+/// mark or the selected streams' end, whichever comes first.
+fn extras(file: mp4read.TrackFile, end_ms: f64) -> mkvwrite.Extras fails { Error } {
+    let out = mkvwrite.Extras.none()
+    global_tags(file.tags, mut out)?
+    if file.chapters.is_empty() { return move out }
+    let end_ns = (end_ms * 1000000.0).round().to_u64()
+    if !end_ms.is_finite() || end_ns == 0 || end_ns > std.i64.MAX.to_u64() {
+        fail Error { detail: "invalid chapter timeline duration" }
+    }
+    let previous: u64 = 0
+    for i in 0..file.chapters.len() {
+        let c = file.chapters[i]
+        if c.at > std.i64.MAX.to_u64() / 100 || (i > 0 && c.at <= previous) {
+            fail Error { detail: "MP4 chapter $i has an invalid or unordered start" }
+        }
+        previous = c.at
+        let start_ns = c.at * 100
+        if start_ns >= end_ns { continue }
+        if i > 0 { out.chapters[i - 1].end_ns = start_ns }
+        out.chapters.push(mkvwrite.Chapter {
+            uid: i + 1, start_ns, end_ns, title: metadata_text(c.title, "chapter title", 65536)?
+        })
+    }
+    out
+}

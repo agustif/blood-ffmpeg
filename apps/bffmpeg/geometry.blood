@@ -1,0 +1,33 @@
+namespace bffmpeg
+
+fn rate_of(value: str) -> media.Rate fails { media.lossless.Error } {
+    let fps = value.split("/")
+    if fps.len() < 1 || fps.len() > 2 { fail media.lossless.Error { detail: usage() } }
+    let n = std.num.parse_u64(fps[0]) ?? 0u64
+    let d = if fps.len() == 2 { std.num.parse_u64(fps[1]) ?? 0u64 } else { 1u64 }
+    try { media.Rate.new(n, d)? } catch {
+        media.InvalidRate {} => fail media.lossless.Error { detail: "invalid frame rate, expected 1..1000 fps" },
+    }
+}
+
+fn dimensions(value: str, sep: str) -> (u64, u64) fails { media.lossless.Error } {
+    let dims = value.split(sep)
+    if dims.len() != 2 { fail media.lossless.Error { detail: "expected two dimensions" } }
+    let w = std.num.parse_u64(dims[0]) ?? 0u64
+    let h = std.num.parse_u64(dims[1]) ?? 0u64
+    if w == 0 || h == 0 { fail media.lossless.Error { detail: "dimensions must be positive" } }
+    (w, h)
+}
+
+fn scale(value: str) -> (u64, u64) fails { media.lossless.Error } {
+    if !value.starts_with("scale=") { fail media.lossless.Error { detail: "expected scale=WIDTH:HEIGHT" } }
+    dimensions(value[6..], ":")?
+}
+
+fn video_job(source: media.pipeline.Input, size: (u64, u64), fps: str) -> Output fails { media.lossless.Error } {
+    let (width, height) = size
+    if width != 0 && (width < 16 || height < 16 || width > 4096 || height > 4096 || width % 2 != 0 || height % 2 != 0) {
+        fail media.lossless.Error { detail: "FFV1 output needs even dimensions between 16 and 4096" }
+    }
+    .Render(media.pipeline.Job { source: source.clone(), width, height, rate: rate_of(fps)? })
+}

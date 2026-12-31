@@ -1,0 +1,98 @@
+namespace media.lossless
+
+/// Same rate range and PCM16 quantization as Bloodmpeg 3921a51 app/resample.blood.
+/// The official audio filter caps its radius at 768 input samples, or 48 lobes at 16:1.
+priv fn check_rate(rate: u64) fails { Error } {
+    if rate < 1000 || rate > 384000 { fail Error { detail: "sample rate must be 1000..384000 Hz" } }
+}
+
+priv fn target_frames(n: u64, channels: u64, from: u64, rate: u64) -> u64 fails { Error } {
+    check_rate(from)?
+    check_rate(rate)?
+    if from > 16 * rate { fail Error { detail: "downsampling is limited to 16:1" } }
+    let count = std.num.max(1u64, audio.resampled_frames(n, from.to_u32(), rate.to_u32()))
+    if count > sound.WIDE_LIMIT / (channels * 2) { fail Error { detail: "resampled PCM exceeds 256 MiB" } }
+    count
+}
+
+@derive(Copy)
+pub enum AudioContainer { Wav, Flac }
+
+/// PCM16 mono or stereo. Leave unchanged samples bit-exact when only the container changes.
+pub fn resample(data: [u8], input: AudioContainer, output: AudioContainer, rate: u64) -> Vec<u8> fails { Error } {
+    check_rate(rate)?
+    if data.len() > INPUT_LIMIT { fail Error { detail: "audio input exceeds 256 MiB" } }
+    let src = if input is .Wav {
+        read_wav(data)?
+    } else {
+        try { sound.wide_from_flac(data)? } catch {
+            e => fail Error { detail: "FLAC decode: $e" },
+        }
+    }
+    let channels = src.channels
+    if !(src.coding is .Int16) || channels < 1 || channels > 2 || src.mask != sound.default_mask(channels) {
+        fail Error { detail: "resampling requires mono or stereo signed 16-bit PCM with standard channel layout" }
+    }
+    let frames = src.bytes.len() / (2 * channels)
+    let count = target_frames(frames, channels, src.rate, rate)?
+    let pcm = if src.rate == rate { src.bytes } else {
+        resample_pcm(src, rate.to_u32(), count)?
+    }
+    if output is .Wav {
+        return try { sound.pcm_to_wav(pcm, rate.to_u32(), channels.to_u8())? } catch {
+            e => fail Error { detail: "WAV encode: $e" },
+        }
+    }
+    let format = flac.Format { sample_rate: rate.to_u32(), channels: channels.to_u8(), bits_per_sample: 16 }
+    let result = try { flac.encode(format, pcm)? } catch {
+        e => fail Error { detail: "FLAC encode: $e" },
+    }
+    if result.len() > INPUT_LIMIT { fail Error { detail: "resampled FLAC exceeds 256 MiB" } }
+    result
+}
+
+/// Bobine 5995791 resample/stereo.blood deinterleaves into 4096-frame chunks.
+/// With seekable PCM, reset one official filter between channels and share its filter bank.
+priv fn resample_pcm(src: sound.Wide, rate: u32, count: u64) -> Vec<u8> fails { Error } {
+    let stride = src.channels * 2
+    let frames = src.bytes.len() / stride
+    let filter = audio.MonoResampler.new(src.rate.to_u32(), rate)
+    let input = Vec.filled<f32>(4096, 0.0f32)
+    let output = Vec.filled<f32>(4096, 0.0f32)
+    let pcm = std.bytes.Bytes.zeroed(count * stride)
+    for channel in 0..src.channels {
+        if channel > 0 { filter.reset() }
+        let read: u64 = 0
+        let chunk: u64 = 0
+        let used: u64 = 0
+        let sent: u64 = 0
+        while sent < count {
+            let room = std.num.min(output.len(), count - sent)
+            let dst = output.slice_mut(0, room)
+            let wrote = if read < frames {
+                if used == chunk {
+                    chunk = std.num.min(input.len(), frames - read)
+                    used = 0
+                    for i in 0..chunk {
+                        let at = (read + i) * stride + channel * 2
+                        input[i] = std.bytes.load_i16_le(src.bytes, at).to_f32()
+                    }
+                }
+                let done = filter.process(input.view_of()[used..chunk], mut dst)
+                used += done.consumed
+                read += done.consumed
+                if done.written == 0 && done.consumed > 0 { continue }
+                done.written
+            } else {
+                filter.flush(mut dst)
+            }
+            if wrote == 0 { fail Error { detail: "resampler stopped before expected frame count" } }
+            for i in 0..wrote {
+                let sample = std.num.clamp(output[i], -32768.0f32, 32767.0f32).round().to_i16()
+                pcm.put_u16_le((sent + i) * stride + channel * 2, sample.to_u16())
+            }
+            sent += wrote
+        }
+    }
+    pcm.into_vec()
+}

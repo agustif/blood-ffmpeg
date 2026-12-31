@@ -1,0 +1,57 @@
+namespace media.remux
+
+/// Exercise the pinned reader's disk-backed index. Keep the synthetic spans
+/// from writer_source so the first sample reads bytes 1..3 and the next byte 0.
+priv fn index_samples() -> mp4read.TrackFile needs { std.sys.Fs } fails { mp4read.Error, std.sys.IoError } {
+    let source = writer_source()?
+    let info = source.tracks[0].clone()
+    std.sys.Fs.write("/source", [7, 8, 9])?
+    let index = mp4read.track_disk(move info, "/source")?
+    assert std.bytes.eq(index.sample(0, 0)?, [8, 9])
+    index
+}
+
+priv fn changed_before_next_sample(index: mp4read.TrackFile) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { let _ = index.sample(0, 1)?; false } catch {
+        mp4read.Error { at, reason } => at == 0 && reason == "file changed after it was opened",
+        _ => ?,
+    }
+}
+
+test "sample lookup rejects a substituted path with identical size and timestamp" {
+    provide { std.sys.MemFs } {
+        let index = index_samples()?
+        let before = std.sys.Fs.stat("/source")?
+        std.sys.Fs.write("/replacement", [1, 2, 3])?
+        std.sys.Fs.set_times("/replacement", .Omit, .At { value: before.modified })?
+        std.sys.Fs.rename("/replacement", "/source")?
+        let after = std.sys.Fs.stat("/source")?
+        assert after.file_id() != before.file_id()
+        assert after.len == before.len && after.modified == before.modified
+        assert changed_before_next_sample(index)?
+    }
+}
+
+test "sample lookup rejects in-place edits and truncation between packet reads" {
+    provide { std.sys.MemFs } {
+        for shorten in [false, true] {
+            let index = index_samples()?
+            let fd = std.sys.Fs.open("/source", .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let before = std.sys.Fs.stat_fd(fd)?
+            if shorten {
+                // The next sample still fits. Only the indexed file length changed.
+                std.sys.Fs.truncate(fd, 1)?
+                std.sys.Fs.set_times_fd(fd, .Omit, .At { value: before.modified })?
+            } else {
+                let _ = std.sys.Fs.write_at(fd, 0, [1])?
+                std.sys.Fs.set_times_fd(fd, .Omit, .At { value: std.time.Timestamp { ns: 12345 } })?
+            }
+            let after = std.sys.Fs.stat_fd(fd)?
+            assert after.file_id() == before.file_id()
+            assert (after.len != before.len) == shorten
+            assert (after.modified == before.modified) == shorten
+            assert changed_before_next_sample(index)?
+        }
+    }
+}

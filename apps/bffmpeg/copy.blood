@@ -1,0 +1,22 @@
+namespace bffmpeg
+
+/// Option order follows the single-input subset of Bloodmpeg app/cli_maps.blood.
+/// The media library resolves selectors against the actual track index.
+fn copy_options(args: Vec<str>) -> Vec<str> fails { media.remux.Error } {
+    let maps: Vec<str> = []
+    let copy = false
+    if args.len() < 5 || args.len() % 2 == 0 { fail media.remux.Error { detail: usage() } }
+    let i: u64 = 2
+    while i < args.len() - 1 {
+        if args[i] == "-map" {
+            maps.push(args[i + 1].clone())
+        } else if args[i] == "-c" && args[i + 1] == "copy" && !copy {
+            copy = true
+        } else {
+            fail media.remux.Error { detail: "expected -map SELECTOR or -c copy" }
+        }
+        i += 2
+    }
+    if !copy { fail media.remux.Error { detail: "stream selection requires -c copy" } }
+    maps
+}

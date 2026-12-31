@@ -1,0 +1,70 @@
+namespace media.remux
+
+priv fn chapter_source() -> mp4read.TrackFile fails { mp4read.Error } {
+    let stub = writer_source()?
+    let text = stub.tracks[0].clone()
+    text.sound = false
+    text.kind = b"text".to_vec()
+    text.handler = b"text".to_vec()
+    text.scale = 12288
+    text.deltas = [4608, 7680]
+    text.spans = [mp4read.Span { at: 0, size: 5 }, mp4read.Span { at: 5, size: 5 }]
+    let file = mp4read.track_held(stub.tracks[0].clone(), b"\x00\x03One\x00\x03Two")?
+    file.chapter_tracks.push(move text)
+    file
+}
+
+test "QuickTime chapter tracks never join the selectable media list" {
+    provide { std.sys.MemFs } {
+        let file = chapter_source()?
+        file.join()
+        assert file.tracks.len() == 1 && file.others.is_empty()
+        load_chapters(mut file)?
+        let result = extras(file, 1000.0)?
+        assert result.chapters.len() == 2
+        assert result.chapters[0].title == "One" && result.chapters[1].title == "Two"
+        assert result.chapters[0].end_ns == 375000000 && result.chapters[1].start_ns == 375000000
+        assert result.chapters[1].end_ns == 1000000000
+    }
+}
+
+test "Nero marks take precedence over a referenced chapter track" {
+    provide { std.sys.MemFs } {
+        let file = chapter_source()?
+        file.chapters.push(mp4read.TrackChapter { at: 0, title: b"Nero" })
+        load_chapters(mut file)?
+        assert file.chapters.len() == 1 && file.chapters[0].title == b"Nero"
+    }
+}
+
+test "QuickTime chapter edit skips hidden samples and applies its initial wait" {
+    provide { std.sys.MemFs } {
+        let file = chapter_source()?
+        file.chapter_tracks[0].start = 4608
+        file.chapter_tracks[0].wait = 1536
+        load_chapters(mut file)?
+        assert file.chapters.len() == 1 && file.chapters[0].at == 1250000
+        assert file.chapters[0].title == b"Two"
+    }
+}
+
+test "QuickTime title length excludes decorations and handles marked UTF-16" {
+    assert chapter_title(b"\x00\x03One\x00\x00\x00\x0cencd\x00\x00\x01\x00")? == b"One"
+    assert chapter_title(b"\x00\x04\xfe\xff\x00A")? == b"A"
+    assert chapter_title(b"\x00\x04\xff\xfeA\x00")? == b"A"
+    assert chapter_title(b"\x00\x04\xef\xbb\xbfA")? == b"A"
+    assert (try chapter_title(b"\x00\x04abc")) is .Err
+    assert (try chapter_title(b"\x00\x03\xfe\xffA")) is .Err
+    assert (try chapter_title(b"\x00\x04\xfe\xff\xd8\x00")) is .Err
+}
+
+test "truncated and oversized QuickTime reads cannot commit partial marks" {
+    provide { std.sys.MemFs } {
+        let file = chapter_source()?
+        for size in [4u64, 6, 67108864] {
+            file.chapter_tracks[0].spans[1].size = size
+            assert try { load_chapters(mut file)?; false } catch { Error { .. } => true, _ => ? }
+            assert file.chapters.is_empty()
+        }
+    }
+}

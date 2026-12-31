@@ -1,0 +1,39 @@
+namespace media.lossless
+
+/// Only packet metadata and offsets stay resident across codec calls.
+struct Packets {
+    frames: Vec<mkvwrite.FrameInfo>
+    offsets: Vec<u64>
+    bytes: u64
+}
+
+fn Packets.new(count: u64 = 0) -> Packets {
+    Packets { frames: Vec.with_capacity<mkvwrite.FrameInfo>(count), offsets: Vec.with_capacity<u64>(count), bytes: 0 }
+}
+
+fn Packets.append(mut p: Packets, spool: std.os.Fd, track: u64, time_ms: u64, data: [u8])
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if data.is_empty() || data.len() > media.mux.MAX_PACKET_BYTES {
+        fail Error { detail: "encoded packet outside the Matroska size limit" }
+    }
+    std.sys.Fs.write_all(spool, data)?
+    p.offsets.push(p.bytes)
+    p.frames.push(mkvwrite.FrameInfo {
+        track, time_ms, len: data.len(), key: true, discard_ns: 0, duration_ms: 0
+    })
+    p.bytes += data.len()
+}
+
+fn Packets.emit(p: Packets, spool: std.os.Fd, tracks: [mkvwrite.TrackInfo], end_ms: f64, output: std.os.Fd)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    try {
+        media.mux.write(tracks, p.frames, end_ms, output, { i =>
+            try { Result.Ok(std.sys.Fs.read_exact_at(spool, p.offsets[i], p.frames[i].len)?) } catch {
+                e => .Err(media.mux.ReadError.Io(e)),
+            }
+        })?
+    } catch {
+        media.mux.Error { detail } => fail Error { detail },
+        _ => ?,
+    }
+}

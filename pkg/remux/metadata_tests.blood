@@ -1,0 +1,39 @@
+namespace media.remux
+
+test "packed mdhd letters, QuickTime codes and unknown language values" {
+    assert track_language(0x15c7) == "eng"
+    assert track_language(0x4e01) == "spa"
+    assert track_language(0x55c4) == "und"
+    assert track_language(0) == "eng"
+    assert track_language(6) == "spa"
+    assert track_language(23) == "kor"
+    for bad in [24u64, 0x400, 0x7fff, 0x95c7, std.u64.MAX] {
+        assert track_language(bad) == "und"
+    }
+}
+
+test "metadata maps title and dispositions without replacing codec settings" {
+    let source = writer_source()?
+    let track = mkvwrite.TrackInfo {
+        kind: 2, codec: "A_AAC", private: [0x11, 0x90], width: 0, height: 0
+        rate: 48000, channels: 2, bit_depth: 0, default_ns: 0, delay_ns: 0, preroll_ns: 0
+    }
+    source.tracks[0].name = b"SoundHandler".to_vec()
+    metadata(source.tracks[0], mut track)?
+    assert track.name.is_empty() && track.main && !track.forced
+    source.tracks[0].language = 0x4e01
+    source.tracks[0].title = std.slice.to_vec(std.bytes.of_str("Español"))
+    source.tracks[0].enabled = false
+    source.tracks[0].forced = true
+    metadata(source.tracks[0], mut track)?
+    assert track.language == "spa" && track.name == "Español"
+    assert !track.main && track.forced
+    assert track.codec == "A_AAC" && track.channels == 2 && track.rate == 48000
+    source.tracks[0].title = [0xff]
+    assert (try metadata(source.tracks[0], mut track)) is .Err
+    source.tracks[0].title = [65, 0, 66]
+    assert (try metadata(source.tracks[0], mut track)) is .Err
+    source.tracks[0].title = std.bytes.Bytes.zeroed(65536).into_vec()
+    assert (try metadata(source.tracks[0], mut track)) is .Err
+    assert track.name == "Español"
+}

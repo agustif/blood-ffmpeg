@@ -1,0 +1,64 @@
+namespace media.mux
+
+@derive(Show)
+pub struct Error { pub detail: str }
+
+/// Preserve I/O failures through the packet callback so CLI callers can distinguish bad media.
+pub enum ReadError { Io(std.sys.IoError), Invalid(str) }
+
+/// The pinned writer rejects two million packets and above.
+pub const MAX_PACKETS: u64 = 1999999
+
+// Match mp4read's sample limit. The planner normally stops at 5 MiB, but
+// may place a single larger packet in its own cluster with EBML overhead.
+pub const MAX_PACKET_BYTES: u64 = 64 * 1024 * 1024
+const MAX_CLUSTER_BYTES: u64 = MAX_PACKET_BYTES + 1024
+
+/// Check the combined packet budget before reserving either input's frame table.
+pub fn fits(count: u64, additional: u64) -> bool {
+    count <= MAX_PACKETS && additional <= MAX_PACKETS - count
+}
+
+/// Check every cluster before emitting the header or requesting packet bytes.
+fn check_clusters(clusters: [mkvwrite.GenCluster]) fails { Error } {
+    for c in clusters {
+        if c.size > MAX_CLUSTER_BYTES { fail Error { detail: "Matroska cluster exceeds the payload budget" } }
+    }
+}
+
+/// Adopt convert.sh 68eb087's prepare/cluster loop with Bloodmpeg's read callback.
+/// The callback receives the original frame index. Payloads live for one cluster.
+/// The caller owns an empty staging file and publishes it only after successful close.
+pub fn write(tracks: [mkvwrite.TrackInfo], frames: [mkvwrite.FrameInfo], end_ms: f64,
+             output: std.os.Fd, read: (u64) -> Result<Vec<u8>, ReadError>, extras: mkvwrite.Extras = mkvwrite.Extras {})
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !fits(0, frames.len()) { fail Error { detail: "Matroska packet limit exceeded" } }
+    for i in 0..frames.len() {
+        if frames[i].len > MAX_PACKET_BYTES { fail Error { detail: "packet $i exceeds 64 MiB" } }
+    }
+    let plan = try { mkvwrite.prepare(tracks, frames, end_ms, extras)? } catch {
+        mkvwrite.TrackError { reason } => fail Error { detail: "Matroska plan: $reason" },
+    }
+    check_clusters(plan.clusters)?
+    std.sys.Fs.write_all(output, plan.head)?
+    for c in plan.clusters {
+        let data = Vec.with_capacity<Vec<u8>>(c.end - c.first)
+        for k in c.first..c.end {
+            let i = plan.order[k]
+            let packet = match read(i) {
+                .Ok(bytes) => move bytes,
+                .Err(.Io(e)) => fail e,
+                .Err(.Invalid(detail)) => fail Error { detail },
+            }
+            // mkvwrite.cluster trusts each length when slicing the supplied packet.
+            if packet.len() != frames[i].len { fail Error { detail: "packet $i changed length" } }
+            data.push(move packet)
+        }
+        let bytes = try { mkvwrite.cluster(plan, frames, c, data)? } catch {
+            mkvwrite.TrackError { reason } => fail Error { detail: "Matroska cluster: $reason" },
+        }
+        std.sys.Fs.write_all(output, bytes)?
+    }
+    std.sys.Fs.write_all(output, plan.tail)?
+    if std.sys.Fs.size(output)? != plan.size { fail Error { detail: "Matroska output size differs from plan" } }
+}

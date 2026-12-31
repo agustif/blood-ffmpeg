@@ -1,0 +1,77 @@
+namespace media.lossless
+
+test "same-rate PCM16 survives WAV and FLAC samples at both signed extremes" {
+    let pcm: Vec<u8> = [0, 128, 255, 127, 1, 0, 255, 255]
+    let wav = sound.pcm_to_wav(pcm, 48000, 2)?
+    let compressed = resample(wav, .Wav, .Flac, 48000)?
+    assert flac.decode(compressed, 8)?.pcm_le == pcm
+    assert resample(compressed, .Flac, .Wav, 48000)? == wav
+}
+
+test "channel isolation and 48 to 44.1 kHz duration across chunks and a partial tail" {
+    let pcm = Vec.new<u8>()
+    for _ in 0u64..9600 {
+        pcm.push_u16_le(12000)
+        pcm.push_u16_le(0)
+    }
+    let input = sound.pcm_to_wav(pcm, 48000, 2)?
+    let wav = resample(input, .Wav, .Wav, 44100)?
+    let result = read_wav(wav)?
+    assert result.rate == 44100 && result.channels == 2 && result.bytes.len() == 8820 * 4
+    for i in 0u64..8820 {
+        assert std.bytes.load_i16_le(result.bytes, i * 4 + 2) == 0
+        if i >= 128 && i < 8692 { assert std.bytes.load_i16_le(result.bytes, i * 4) == 12000 }
+    }
+}
+
+test "upsampling drains delayed frames without shifting a mono impulse" {
+    let pcm = std.bytes.Bytes.zeroed(5000 * 2)
+    pcm.put_u16_le(4200 * 2, 20000)
+    let src = flac.encode(flac.Format { sample_rate: 8000, channels: 1, bits_per_sample: 16 }, pcm)?
+    let out = resample(src, .Flac, .Flac, 48000)?
+    let raw = flac.decode(out, 60000)?
+    assert raw.format.sample_rate == 48000 && raw.format.channels == 1
+    assert raw.pcm_le.len() == 60000
+    assert std.bytes.load_i16_le(raw.pcm_le, 4200 * 6 * 2) == 20000
+    assert std.bytes.load_i16_le(raw.pcm_le, 0) == 0
+}
+
+test "resampling rounds duration half up and bounds short inputs" {
+    let wav = sound.pcm_to_wav([1, 0, 2, 0, 3, 0], 48000, 1)?
+    assert inspect_wav(resample(wav, .Wav, .Wav, 24000)?)?.samples_per_channel == 2
+    let tiny = sound.pcm_to_wav([1, 0], 48000, 1)?
+    assert inspect_wav(resample(tiny, .Wav, .Wav, 8000)?)?.samples_per_channel == 1
+    assert inspect_wav(resample(tiny, .Wav, .Wav, 192000)?)?.samples_per_channel == 4
+    assert (try target_frames(10000000, 2, 8000, 384000)) is .Err
+}
+
+test "resampling refuses invalid rates, unsupported layouts, depths and corrupt data" {
+    let wav = sound.pcm_to_wav([0, 0], 48000, 1)?
+    for rate in [0u64, 999, 1000, 384001, std.u64.MAX] {
+        assert (try resample(wav, .Wav, .Flac, rate)) is .Err
+    }
+    for channels in [1u8, 3] {
+        let bits = if channels == 1 { 24u8 } else { 16u8 }
+        let format = flac.Format { sample_rate: 48000, channels, bits_per_sample: bits }
+        let input = flac.encode(format, std.bytes.Bytes.zeroed(format.frame_bytes()?))?
+        assert (try resample(input, .Flac, .Wav, 44100)) is .Err
+    }
+    assert (try resample(b"fLaC", .Flac, .Wav, 48000)) is .Err
+    assert (try resample(b"RIFF", .Wav, .Flac, 48000)) is .Err
+}
+
+test "2:1 decimation suppresses out-of-band energy without clipping the passband" {
+    let pcm = Vec.new<u8>()
+    for _ in 0u64..2400 {
+        // A 48 kHz component riding a constant offset at 96 kHz.
+        pcm.push_u16_le(16000)
+        pcm.push_u16_le((-8000i16).to_u16())
+    }
+    let input = sound.pcm_to_wav(pcm, 96000, 1)?
+    let result = read_wav(resample(input, .Wav, .Wav, 48000)?)?
+    assert result.bytes.len() == 2400 * 2
+    for i in 128u64..2272 {
+        let v = std.bytes.load_i16_le(result.bytes, i * 2)
+        assert v >= 3999 && v <= 4001
+    }
+}

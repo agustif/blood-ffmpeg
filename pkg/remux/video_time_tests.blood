@@ -1,0 +1,153 @@
+namespace media.remux
+
+priv fn timing_track() -> mp4read.TrackInfo {
+    mp4read.TrackInfo {
+        sound: false, scale: 1000, language: 0, name: [], entry: [], kind: b"avc1"
+        setup: [], setup_kind: [], rate: 0, channels: 0, pcm: .None, mask: 0, matrix: []
+        shown_width: 0, shown_height: 0, enabled: true
+        spans: [mp4read.Span { at: i * 10, size: i + 1 } for i in 0u64..4]
+        deltas: [40, 40, 40, 40], shifts: [80, 160, 40, 40], keys: [true, false, false, false]
+        wait: 17, start: 80, length: 160
+    }
+}
+
+test "video decode order survives a B-picture edit and initial wait" {
+    let t = timing_track()
+    let frames: Vec<mkvwrite.FrameInfo> = []
+    assert video_default_ns(t)? == 40000000
+    assert video_frames(t, 3, mut frames)? == 177.0
+    assert frames.len() == 4
+    let pts: Vec<u64> = [17, 137, 57, 97]
+    for i in 0..frames.len() {
+        assert frames[i].time_ms == pts[i]
+        assert frames[i].track == 3 && frames[i].len == i + 1
+        assert frames[i].key == (i == 0)
+    }
+}
+
+test "video signed composition times round absolute NTSC ticks once" {
+    let t = timing_track()
+    t.scale = 30000
+    t.deltas = [1001, 1001, 1001, 1001]
+    t.shifts = [0, 2002, -1001, -1001]
+    t.start = 0
+    t.wait = 0
+    t.length = 0
+    t.keys = []
+    let frames: Vec<mkvwrite.FrameInfo> = []
+    assert video_default_ns(t)? == 33366667
+    let end = video_frames(t, 0, mut frames)?
+    assert end > 133.46 && end < 133.47
+    assert frames[1].time_ms == 100 && frames[1].key
+    assert frames[2].time_ms == 33 && frames[3].time_ms == 67
+}
+
+test "video edit refusals roll back the appended frame metadata" {
+    let t = timing_track()
+    let frames: Vec<mkvwrite.FrameInfo> = []
+    let _ = video_frames(t, 0, mut frames)?
+    t.length = 150
+    assert (try video_frames(t, 1, mut frames)) is .Err
+    assert frames.len() == 4
+    t.length = 160
+    t.start = 81
+    assert (try video_frames(t, 1, mut frames)) is .Err
+    assert frames.len() == 4
+}
+
+test "video default step allows a short tail and omits a long tail" {
+    let t = timing_track()
+    t.deltas[3] = 20
+    assert video_default_ns(t)? == 40000000
+    t.deltas[3] = 80
+    assert video_default_ns(t)? == 0
+    t.scale = 90000
+    let frames: Vec<mkvwrite.FrameInfo> = []
+    assert (try video_frames(t, 0, mut frames)) is .Err
+}
+
+test "video refuses invalid tables, missing sync and out-of-range times" {
+    let t = timing_track()
+    let frames: Vec<mkvwrite.FrameInfo> = []
+    t.keys = [false, true, true, true]
+    assert (try video_frames(t, 0, mut frames)) is .Err
+    t.keys = []
+    t.wait = std.u64.MAX
+    assert (try video_frames(t, 0, mut frames)) is .Err
+    t.wait = 0
+    t.shifts = [0]
+    assert (try video_frames(t, 0, mut frames)) is .Err
+    t.shifts = []
+    t.deltas = [40, 50, 40, 40]
+    assert video_default_ns(t)? == 0
+    t.scale = 0
+    assert (try video_frames(t, 0, mut frames)) is .Err
+    assert frames.is_empty()
+}
+
+test "variable durations retain the previous packet reference for non-key frames" {
+    let t = timing_track()
+    t.shifts = []
+    t.start = 0
+    t.wait = 0
+    t.length = 0
+    t.deltas = [40, 80, 80, 40]
+    assert track_duration_ns(t)? == 60000000
+    let frames: Vec<mkvwrite.FrameInfo> = []
+    assert video_frames(t, 0, mut frames)? == 240.0
+    assert frames[0].duration_ms == 40 && frames[0].needs_ms == 0
+    assert frames[1].duration_ms == 80 && frames[1].needs_ms == 40
+    assert frames[2].duration_ms == 80 && frames[2].needs_ms == 80
+    // Packet 1 presents after packet 2. Presentation gaps differ from STTS.
+    t.shifts = [0, 100, -40, 0]
+    assert video_frames(t, 1, mut frames)? == 240.0
+    assert frames[4].duration_ms == 80 && frames[4].needs_ms == 0
+    assert frames[5].duration_ms == 60 && frames[5].needs_ms == 140
+    assert frames[6].duration_ms == 60 && frames[6].needs_ms == -60
+    assert frames[7].duration_ms == 40 && frames[7].needs_ms == 120
+}
+
+test "variable composition rejects coincident frames, overlong references and hidden edits" {
+    let t = timing_track()
+    t.start = 0
+    t.wait = 0
+    t.length = 0
+    t.deltas = [40, 80, 80, 40]
+    t.shifts = [0, 40, -40, 0]
+    let frames: Vec<mkvwrite.FrameInfo> = []
+    assert (try video_frames(t, 0, mut frames)) is .Err
+    t.shifts = [0, 31000, -40, 0]
+    assert (try video_frames(t, 0, mut frames)) is .Err
+    t.shifts = [0, 100, -40, 0]
+    t.length = 210
+    assert (try video_frames(t, 0, mut frames)) is .Err
+    assert frames.is_empty()
+}
+
+/// Check the actual EBML signed value, including the extra sign byte for +128.
+test "grouped video references preserve signed widths in both directions" {
+    let tracks: Vec<mkvwrite.TrackInfo> = [video(avc_track())?]
+    let frames: Vec<mkvwrite.FrameInfo> = []
+    for ms in [0u64, 128, 1, 130, 2] {
+        let key = frames.is_empty()
+        let needs = if key { 0i64 } else { ms.to_i64() - frames[frames.len() - 1].time_ms.to_i64() }
+        frames.push(mkvwrite.FrameInfo {
+            track: 0, time_ms: ms, len: 1, key, discard_ns: 0, duration_ms: 1, needs_ms: needs
+        })
+    }
+    let packets: Vec<Vec<u8>> = [[0], [1], [2], [3], [4]]
+    let out = mkvwrite.mux_tracks(tracks, frames, packets, 131.0)?
+    let refs: Vec<Vec<u8>> = [
+        [0xfb,0x81,0x80], [0xfb,0x81,0x7f], [0xfb,0x82,0xff,0x7f], [0xfb,0x82,0x00,0x80]
+    ]
+    let from: u64 = 0
+    for reference in refs {
+        let at = std.bytes.find(out, from, out.len(), reference)
+        assert at < out.len()
+        from = at + reference.len()
+    }
+    for invalid in [0i64, -127, -30001, std.i64.MIN] {
+        frames[4].needs_ms = invalid
+        assert (try mkvwrite.prepare(tracks, frames, 131.0)) is .Err
+    }
+}

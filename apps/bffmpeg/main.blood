@@ -1,0 +1,94 @@
+namespace bffmpeg
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 1 && (args[0] == "--version" || args[0] == "-version") {
+            return try { std.sys.Stdio.write_out("bffmpeg ${media.VERSION}\n")?; 0u8 } catch {
+                std.sys.IoError { .. } => 1u8,
+            }
+        }
+        if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+            std.sys.Stdio.eprintln(usage())
+            return 0
+        }
+        try {
+            let watch = std.sys.Signals.open([.Int, .Term])?
+            let state = std.sync.Mutex.new(Stop { watch: move watch, status: 0 })
+            let result = try execute(args, state)
+            let Stop { watch, status } = std.sync.Mutex.into_inner(move state)
+            std.sys.Signals.close(move watch)?
+            if status != 0 {
+                std.sys.Stdio.eprintln("bffmpeg: interrupted before publication")
+                return status
+            }
+            result?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                if path.is_empty() { std.sys.Stdio.eprintln("bffmpeg: $kind") }
+                else { std.sys.Stdio.eprintln("bffmpeg: $path ($kind)") }
+                1u8
+            },
+        }
+    }
+}
+
+fn usage() -> str {
+    "bffmpeg -i movie.mp4 [-map 0:v:0 -map 0:a:1 -map 0:s] -c copy out.mkv\nbffmpeg -i movie.mkv -an -f rawvideo frames.yuv\nbffmpeg -i movie.mkv -vn -f s16le samples.pcm\nbffmpeg -i movie.mp4 -an -vf scale=320:180 -r 25 -c:v ffv1 out.mkv\nbffmpeg -framerate 25 -i frame%03d.png [-vf scale=320:180] out.mkv\nbffmpeg -i image.png [-vf scale=320:180] out.jpg\nbffmpeg -s WIDTHxHEIGHT -r FPS -i video.yuv [-i audio.pcm] out.mkv\nbffmpeg -i audio.wav [-ar 44100] out.flac (also reverse)\nbffmpeg -i audio.pcm out.flac (also reverse)\nRaw input: YUV420P, integer or N/D fps, stereo s16le 48000 Hz. Output must be new."
+}
+
+fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio }
+    fails { media.lossless.Error, media.remux.Error, media.decode.Error, media.picture.Error, std.sys.IoError } {
+    if args.len() < 3 { fail media.lossless.Error { detail: usage() } }
+    let path = args[args.len() - 1]
+    if std.sys.Fs.exists(path)? { fail media.lossless.Error { detail: "output exists: $path" } }
+    let source = operation(args, path)?
+    publish(path, source)?
+    std.sys.Stdio.eprintln("bffmpeg: wrote $path")
+}
+
+fn operation(args: Vec<str>, path: str) -> Output needs { std.sys.Fs }
+    fails { media.lossless.Error, media.remux.Error, media.decode.Error, media.picture.Error, std.sys.IoError } {
+    let n = args.len()
+    if args[0] == "-i" {
+        if n == 6 && args[3] == "-f" {
+            if args[2] == "-an" && args[4] == "rawvideo" { return .RawVideo(args[1].clone()) }
+            if args[2] == "-vn" && args[4] == "s16le" { return .RawAudio(args[1].clone()) }
+            fail media.decode.Error { detail: usage() }
+        }
+        if n == 3 || (n == 5 && args[2] == "-vf") {
+            if path.ends_with(".png") || path.ends_with(".jpg") || path.ends_with(".jpeg") {
+                let (w, h) = if n == 5 { scale(args[3])? } else { (0u64, 0u64) }
+                let input = std.sys.Fs.read_regular_bounded(args[1], media.picture.INPUT_LIMIT)?
+                let ext = if path.ends_with(".png") { "png" } else { "jpg" }
+                return .Buffered(media.picture.convert(input, ext, w, h)?)
+            }
+            if n == 3 { return .Buffered(audio_bytes(args[1], path, .None)?) }
+            fail media.picture.Error { detail: "scale requires a PNG or JPEG output" }
+        }
+        if n == 5 && args[2] == "-ar" {
+            let hz = std.num.parse_u64(args[3]) ?? 0u64
+            return .Buffered(audio_bytes(args[1], path, .Some(hz))?)
+        }
+    }
+    if !path.ends_with(".mkv") { fail media.lossless.Error { detail: "expected .mkv output" } }
+    if args[0] == "-i" {
+        if n == 10 && args[2] == "-an" && args[3] == "-vf" && args[5] == "-r" && args[7] == "-c:v" && args[8] == "ffv1" {
+            return video_job(.Video(args[1].clone()), scale(args[4])?, args[6])?
+        }
+        let maps = copy_options(args)?
+        return .StreamCopy { input: args[1].clone(), maps: move maps }
+    }
+    if args[0] == "-framerate" && (n == 5 || (n == 7 && args[4] == "-vf")) && args[2] == "-i" {
+        let size = if n == 7 { scale(args[5])? } else { (0u64, 0u64) }
+        return video_job(.Sequence(args[3].clone()), size, args[1])?
+    }
+    if (n != 7 && n != 9) || args[0] != "-s" || args[2] != "-r" || args[4] != "-i" || (n == 9 && args[6] != "-i") {
+        fail media.lossless.Error { detail: usage() }
+    }
+    let (width, height) = dimensions(args[1], "x")?
+    .Lossless(media.lossless.Raw {
+        width, height, rate: rate_of(args[3])?, video: args[5].clone()
+        audio: if n == 9 { .Some(args[7].clone()) } else { .None }
+    })
+}

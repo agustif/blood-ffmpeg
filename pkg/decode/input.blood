@@ -1,0 +1,54 @@
+namespace media.decode
+
+/// Both raw extractors use the same pinned disk index and report the byte offset.
+fn open_input(path: str) -> mp4read.TrackFile needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    try { mp4read.open_tracks(path)? } catch {
+        mp4read.Error { at, reason } => fail Error { detail: "MP4 byte $at: $reason" },
+        _ => ?,
+    }
+}
+
+/// Geometry and presentation count of a tightly packed 8-bit planar YUV420P stream.
+@derive(Copy)
+pub struct Video { pub width: u64, pub height: u64, pub count: u64 }
+
+fn detect(path: str) -> media.probe.Reader needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    try { media.probe.detect(path)? } catch {
+        media.probe.Error { detail } => fail Error { detail },
+        _ => ?,
+    }
+}
+
+pub fn video(path: str, output: std.os.Fd) -> Video needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    match detect(path)? {
+        .IsoBmff => decode_video(open_input(path)?, output)?,
+        .Matroska => {
+            let file = open_mkv(path)?
+            let i = select_mkv(file, 1)?
+            let t = file.tracks[i]
+            match t.codec {
+                "V_FFV1" | "V_MS/VFW/FOURCC" => mkv_ffv1(file, i, output)?,
+                "V_MPEG4/ISO/AVC" => mkv_avc(file, i, output)?,
+                _ => fail Error { detail: "unsupported Matroska video codec" },
+            }
+            Video { width: t.width, height: t.height, count: t.frames.len() }
+        },
+        _ => fail Error { detail: "expected a video container" },
+    }
+}
+
+pub fn audio(path: str, output: std.os.Fd) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    match detect(path)? {
+        .IsoBmff => decode_audio(open_input(path)?, output)?,
+        .Matroska => {
+            let file = open_mkv(path)?
+            let i = select_mkv(file, 2)?
+            match file.tracks[i].codec {
+                "A_FLAC" => mkv_flac(file, i, output)?,
+                "A_AAC" => mkv_aac(file, i, output)?,
+                _ => fail Error { detail: "unsupported Matroska audio codec" },
+            }
+        },
+        _ => fail Error { detail: "expected MP4, M4A or Matroska audio" },
+    }
+}

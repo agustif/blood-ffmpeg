@@ -1,0 +1,26 @@
+namespace media.probe
+
+/// MP4 and MOV keep per-track time bases. A zero container scale means there
+/// is no shared Matroska timestamp scale. Numbers are one-based output ordinals.
+pub fn inspect_mp4(path: str) -> Container needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let index = try { mp4read.open_tracks(path)? } catch {
+        mp4read.Error { at, reason } => fail Error { detail: "ISO BMFF byte $at: $reason" },
+        _ => ?,
+    }
+    index.join()
+    let streams: Vec<Track> = []
+    for track in index.tracks {
+        let id = std.text.from_utf8_lossy(track.kind)
+        let number = streams.len() + 1
+        streams.push(Track {
+            number, codec_id: id, packets: track.spans.len()
+            width: track.shown_width >> 16, height: track.shown_height >> 16
+            sample_rate: track.rate, channels: track.channels, default_duration_ns: 0
+            ticks_per_second: track.scale
+        })
+    }
+    Container {
+        format_name: if index.quicktime { "mov" } else { "mp4" }
+        timecode_scale_ns: 0, streams: move streams
+    }
+}

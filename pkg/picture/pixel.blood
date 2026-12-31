@@ -1,0 +1,44 @@
+namespace media.picture
+
+/// Both formats use tight rows. Bound both axes before multiplying caller-supplied values.
+fn pixel_count(width: u64, height: u64) -> u64 fails { Error } {
+    if width < 2 || height < 2 || width > 4096 || height > 4096 || (width | height) % 2 != 0 {
+        fail Error { detail: "YUV420P requires even dimensions from 2 to 4096" }
+    }
+    width * height
+}
+
+/// Straight RGBA8 to limited-range BT.601 Y, U, V. Alpha is discarded without compositing.
+/// Adapted from Bloodmpeg 3921a51 app/images.blood and app/filter_rgb.blood (MIT).
+pub fn to_yuv420(pic: image.Image) -> Vec<u8> fails { Error } {
+    let width = pic.w.to_u64()
+    let height = pic.h.to_u64()
+    let n = pixel_count(width, height)?
+    let src = pic.pixels.view_of()
+    try { let _ = image.source_bytes(pic, n)? } catch {
+        e => fail Error { detail: "expected one packed RGBA8 frame: $e" },
+    }
+    let out = Vec.zeroed_u8(n * 3 / 2)
+    for by in 0u64..height / 2 {
+        for bx in 0u64..width / 2 {
+            let rr: i32 = 0
+            let gg: i32 = 0
+            let bb: i32 = 0
+            for k in 0u64..4 {
+                let at = (by * 2 + k / 2) * width + bx * 2 + k % 2
+                let r = src[at * 4].to_i32()
+                let g = src[at * 4 + 1].to_i32()
+                let b = src[at * 4 + 2].to_i32()
+                out[at] = ((16829 * r + 33039 * g + 6416 * b + (16 << 16) + 32768) >> 16).to_u8()
+                rr += r
+                gg += g
+                bb += b
+            }
+            // Sum each 2x2 block before one round-half-up division by four times Q16.
+            let uv = n + by * (width / 2) + bx
+            out[uv] = ((-9714 * rr - 19070 * gg + 28784 * bb + (128 << 18) + 131072) >> 18).to_u8()
+            out[uv + n / 4] = ((28784 * rr - 24103 * gg - 4681 * bb + (128 << 18) + 131072) >> 18).to_u8()
+        }
+    }
+    move out
+}

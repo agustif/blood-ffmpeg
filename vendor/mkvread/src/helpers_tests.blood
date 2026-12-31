@@ -1,0 +1,33 @@
+namespace mkvread_tests
+fn put(mut out: Vec<u8>, id: u64, body: [u8]) {
+    let shift: u64 = 32
+    while shift > 0 {
+        shift -= 8
+        if id >> shift != 0 { out.push(((id >> shift) & 0xFF).to_u8()) }
+    }
+    out.push_u64_be(0x0100000000000000 + body.len())
+    out.push_bytes(body)
+}
+
+fn number(v: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u64_be(v)
+    b
+}
+
+/// Stereo AAC-LC at 48 kHz.
+const STEREO: [u8; 2] = [0x11, 0x90]
+
+/// The parts of an audio track entry that every such track needs.
+fn sound_entry(id: u64, config: [u8], rate: u64, channels: u64) -> Vec<u8> {
+    let sound: Vec<u8> = []
+    put(mut sound, 0xB5, number(rate.to_f64().to_bits()))
+    put(mut sound, 0x9F, number(channels))
+    let track: Vec<u8> = []
+    put(mut track, 0xD7, number(id))
+    put(mut track, 0x83, number(2))
+    put(mut track, 0x86, b"A_AAC")
+    put(mut track, 0x63A2, config)
+    put(mut track, 0xE1, sound)
+    track
+}

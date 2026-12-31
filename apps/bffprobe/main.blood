@@ -1,0 +1,41 @@
+namespace bffprobe
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 1 && (args[0] == "--version" || args[0] == "-version") {
+            return try { std.sys.Stdio.write_out("bffprobe ${media.VERSION}\n")?; 0u8 } catch {
+                std.sys.IoError { .. } => 1u8,
+            }
+        }
+        if args.len() != 1 || args[0] == "--help" || args[0] == "-h" {
+            std.sys.Stdio.eprintln("bffprobe INPUT\nInspect Matroska, WebM, MP4, MOV, M4A, PNG, JPEG, WAV or native FLAC by signature. Print JSON.")
+            return if args.len() == 1 { 0u8 } else { 2u8 }
+        }
+        try {
+            let path = args[0]
+            let json = match media.probe.detect(path)? {
+                .Wave => {
+                    let input = std.sys.Fs.read_regular_bounded(path, media.lossless.INPUT_LIMIT)?
+                    std.json.encode(media.lossless.inspect_wav(input)?)
+                },
+                .Picture => {
+                    let input = std.sys.Fs.read_regular_bounded(path, media.picture.INPUT_LIMIT)?
+                    std.json.encode(media.picture.inspect(input)?)
+                },
+                .Flac => {
+                    let input = std.sys.Fs.read_regular_bounded(path, media.lossless.INPUT_LIMIT)?
+                    std.json.encode(media.lossless.inspect_flac(input)?)
+                },
+                .IsoBmff => std.json.encode(media.probe.inspect_mp4(path)?),
+                .Matroska => std.json.encode(media.probe.inspect(path)?),
+            }
+            std.sys.Stdio.write_out("$json\n")?
+            0u8
+        } catch {
+            media.lossless.Error { detail } | media.picture.Error { detail } => { std.sys.Stdio.eprintln("bffprobe: $detail"); 2u8 },
+            media.probe.Error { detail } => { std.sys.Stdio.eprintln("bffprobe: $detail"); 2u8 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bffprobe: $path ($kind)"); 1u8 },
+        }
+    }
+}

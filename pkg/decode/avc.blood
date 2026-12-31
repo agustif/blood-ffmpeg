@@ -1,0 +1,127 @@
+namespace media.decode
+
+// Keep the index, one compressed packet and the nominal decoder reference planes
+// bounded separately. These limits exclude the decoder's motion and slice scratch.
+const AVC_MAX_FRAMES: u64 = 1000000
+priv const AVC_MAX_PACKET: u64 = 16 * 1024 * 1024
+priv const AVC_MAX_PLANES: u64 = 128 * 1024 * 1024
+
+fn decode_video(file: mp4read.TrackFile, output: std.os.Fd) -> Video needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let source = file.tracks.len()
+    for i in 0..file.tracks.len() {
+        if file.tracks[i].pictures() {
+            if source != file.tracks.len() { fail Error { detail: "raw output requires exactly one video track" } }
+            source = i
+        }
+    }
+    if source == file.tracks.len() { fail Error { detail: "no video track" } }
+    let t = file.tracks[source]
+    let config = avc_config(t)?
+    let slots = avc_slots(t)?
+    decode_avc(t.setup, config, slots, output, { i =>
+        try { file.sample(source, i)? } catch {
+            mp4read.Error { at, reason } => fail Error { detail: "AVC packet $i at byte $at: $reason" },
+            _ => ?,
+        }
+    })?
+    Video { width: config.width, height: config.height, count: slots.len() }
+}
+
+fn decode_avc(setup: [u8], config: avchead.Config, slots: [u64], output: std.os.Fd,
+              read: |u64| -> Vec<u8> fails E)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError, E } {
+    let decoder = try { avc.Decoder.new(setup, config.width, config.height)? } catch {
+        avc.Error { reason } => fail Error { detail: "AVC decoder: $reason" },
+    }
+    let stride = config.width * config.height * 3 / 2
+    for i in 0..slots.len() {
+        let packet = read(i)?
+        // The decoder permits some in-band switches. Our raw profile fixes the
+        // reference budget and the output layout at the initial configuration.
+        let change = try { avchead.follow(config, packet)? } catch {
+            avchead.Error { reason } => fail Error { detail: "AVC packet $i: $reason" },
+        }
+        if change.is_some() { fail Error { detail: "AVC parameter sets changed at packet $i" } }
+        let pixels = try { decoder.decode(packet)? } catch {
+            avc.Error { reason } => fail Error { detail: "AVC frame $i: $reason" },
+        }
+        if pixels.len() != stride { fail Error { detail: "unexpected YUV420P length at frame $i" } }
+        // The fixed stride lets us place B-frames in presentation order on disk.
+        // No decoded picture queue or whole-video allocation is necessary.
+        let _ = std.sys.Fs.write_at(output, slots[i] * stride, pixels)?
+    }
+    if std.sys.Fs.size(output)? != stride * slots.len() {
+        fail Error { detail: "incomplete raw video output" }
+    }
+}
+
+fn avc_config(t: mp4read.TrackInfo) -> avchead.Config fails { Error } {
+    if !t.enabled { fail Error { detail: "disabled AVC video track" } }
+    if t.matrix != mp4read.identity_matrix() { fail Error { detail: "raw output requires an identity MP4 display matrix" } }
+    let config = try { media.remux.avc_profile(t)? } catch {
+        media.remux.Error { detail } => fail Error { detail },
+    }
+    check_avc_layout(config)?
+    config
+}
+
+fn check_avc_layout(config: avchead.Config) fails { Error } {
+    if !config.frame_only || config.chroma != 1 || config.depth_luma != 8 || config.depth_chroma != 8 {
+        fail Error { detail: "raw output requires progressive 8-bit 4:2:0 AVC" }
+    }
+    if !planes_fit(config) {
+        fail Error { detail: "AVC dimensions or reference planes exceed the decode budget" }
+    }
+}
+
+// Bloodmpeg broad_output.blood stores u16 planes even for 8-bit streams
+// with unequal chroma offsets. Both reference stores retain at least one.
+fn planes_fit(config: avchead.Config) -> bool {
+    if config.coded_w > 4096 || config.coded_h > 4096 || config.coded_w == 0 || config.coded_h == 0 { return false }
+    let bytes = if config.plain() { 1u64 } else { 2u64 }
+    let plane_set = config.coded_w * config.coded_h * 3 / 2 * bytes
+    std.num.max(1u64, config.max_refs) < AVC_MAX_PLANES / plane_set
+}
+
+/// As in convert.sh 68eb087 src/video_frames.blood, map decoding order to
+/// presentation slots. Keep exact ticks so nearby frames never tie after rounding.
+fn avc_slots(t: mp4read.TrackInfo) -> Vec<u64> fails { Error } {
+    let n = t.spans.len()
+    if n == 0 || n > AVC_MAX_FRAMES || t.deltas.len() != n || (!t.keys.is_empty() && t.keys.len() != n) ||
+        (!t.shifts.is_empty() && t.shifts.len() != n) {
+        fail Error { detail: "invalid AVC tables or more than one million frames" }
+    }
+    if !t.is_key(0) || t.wait != 0 { fail Error { detail: "expected an AVC sync start without an initial gap" } }
+    for delta in t.deltas { if delta == 0 { fail Error { detail: "zero AVC sample duration" } } }
+    let pts = t.shown()
+    for i in 0..n {
+        check_avc_packet(i, t.spans[i].size)?
+        if pts[i] < 0 || pts[i].to_u64() < t.start ||
+            (t.length != 0 && pts[i].to_u64() - t.start >= t.length) {
+            fail Error { detail: "MP4 edit hides AVC frame $i" }
+        }
+    }
+    presentation_slots(pts)?
+}
+
+fn check_avc_packet(i: u64, size: u64) fails { Error } {
+    if size == 0 || size > AVC_MAX_PACKET {
+        fail Error { detail: "AVC packet $i is empty or exceeds 16 MiB" }
+    }
+}
+
+/// Input timestamps are in the source clock. Ranking needs no conversion.
+fn presentation_slots(pts: [i64]) -> Vec<u64> fails { Error } {
+    let n = pts.len()
+    let order: Vec<u64> = [i for i in 0..n]
+    order.sort_by_key { i => pts[i] }
+    let slots = Vec.filled<u64>(n, 0)
+    for position in 0..n {
+        let i = order[position]
+        if position > 0 && pts[i] == pts[order[position - 1]] {
+            fail Error { detail: "duplicate AVC presentation time" }
+        }
+        slots[i] = position
+    }
+    slots
+}

@@ -1,0 +1,45 @@
+namespace media.lossless
+
+// Blood 0.0.28 exposes the block size only on an allocated encoder.
+// Preflight the packet count without allocating codec scratch. Tests check the pin.
+priv const FLAC_BLOCK_SAMPLES: u64 = 4096
+priv const PAIR_BYTES: u64 = 4
+
+fn audio_blocks(len: u64) -> u64 fails { Error } {
+    if len == 0 || len % PAIR_BYTES != 0 { fail Error { detail: "expected nonempty stereo s16le sample pairs" } }
+    let samples = len / PAIR_BYTES
+    if samples >= (1u64 << 36) { fail Error { detail: "PCM exceeds FLAC STREAMINFO sample limit" } }
+    1 + (samples - 1) / FLAC_BLOCK_SAMPLES
+}
+
+/// Each packet is written before the buffers are reused. Only the completed
+/// stream header carries the full sample count, frame sizes and PCM checksum.
+fn encode_audio(fd: std.os.Fd, len: u64, spool: std.os.Fd, mut index: Packets) -> mkvwrite.TrackInfo
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let blocks = audio_blocks(len)?
+    let format = stereo()
+    let encoder = try { flac.Encoder.new(format)? } catch {
+        e => fail Error { detail: "FLAC encoder: $e" },
+    }
+    if encoder.block_size() != FLAC_BLOCK_SAMPLES { fail Error { detail: "FLAC block size differs from preflight" } }
+    let stride = encoder.block_size() * PAIR_BYTES
+    let data = std.bytes.Bytes.with_capacity(stride)
+    let packet = Vec.with_capacity<u8>(encoder.max_encoded_frame_bytes())
+    let rate = format.sample_rate.to_u64()
+    for i in 0..blocks {
+        let offset = i * stride
+        read_unit(fd, offset, std.num.min(stride, len - offset), mut data)?
+        let _ = try { encoder.encode_frame_into(data, mut packet)? } catch {
+            e => fail Error { detail: "FLAC block $i: $e" },
+        }
+        let ms = (i * encoder.block_size() * 1000 + rate / 2) / rate
+        index.append(spool, 1, ms, packet)?
+    }
+    let config = Vec.new<u8>()
+    config.push_bytes(encoder.stream_header())
+    mkvwrite.TrackInfo {
+        kind: 2, codec: "A_FLAC", private: move config, width: 0, height: 0
+        rate, channels: format.channels.to_u64(), bit_depth: format.bits_per_sample.to_u64()
+        default_ns: 0, delay_ns: 0, preroll_ns: 0
+    }
+}

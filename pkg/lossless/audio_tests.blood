@@ -1,0 +1,52 @@
+namespace media.lossless
+
+test "audio preflight matches FLAC geometry and refuses incomplete sample pairs" {
+    let full = flac.Encoder.new(stereo())?.block_size() * stereo().frame_bytes()?
+    assert audio_blocks(4)? == 1
+    assert audio_blocks(full)? == 1
+    assert audio_blocks(full + 4)? == 2
+    assert audio_blocks(2 * full)? == 2
+    assert (try audio_blocks(0)) is .Err
+    assert (try audio_blocks(full + 2)) is .Err
+    assert (try audio_blocks(1u64 << 38)) is .Err
+    assert (try audio_blocks(std.u64.MAX)) is .Err
+}
+
+test "partial final FLAC frame starts at 85 ms and completes the stream checksum" {
+    provide { std.sys.MemFs } {
+        let input = std.sys.Fs.open("/audio.pcm", .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move input)
+        let spool = std.sys.Fs.open("/packets", .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move spool)
+        let pcm = std.bytes.Bytes.zeroed(4096 * 4)
+        pcm.push_bytes([1, 2, 3, 4])
+        std.sys.Fs.write_all(input, pcm)?
+        let index = Packets.new()
+        let track = encode_audio(input, pcm.len(), spool, mut index)?
+        assert track.codec == "A_FLAC" && track.rate == 48000 && track.channels == 2
+        assert index.frames.len() == 2
+        assert index.frames[0].time_ms == 0 && index.frames[1].time_ms == 85
+        assert index.frames[0].track == 1 && index.frames[1].track == 1
+        let size = index.frames[0].len + index.frames[1].len
+        assert std.sys.Fs.size(spool)? == size
+        let stream = track.private
+        stream.push_bytes(std.sys.Fs.read_exact_at(spool, 0, size)?)
+        assert stream == pcm_to_flac(pcm)?
+        assert inspect_flac(stream)?.samples_per_channel == 4097
+    }
+}
+
+test "truncated PCM cannot append a short read as an encoded packet" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/audio.pcm", [0, 0, 0, 0])?
+        let input = std.sys.Fs.open("/audio.pcm", .Read)?
+        defer std.sys.Fs.close_quiet(move input)
+        let spool = std.sys.Fs.open("/packets", .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move spool)
+        let index = Packets.new()
+        assert try { let _ = encode_audio(input, 8, spool, mut index)?; false } catch {
+            Error { .. } => true, _ => ?,
+        }
+        assert index.frames.is_empty() && std.sys.Fs.size(spool)? == 0
+    }
+}

@@ -1,0 +1,21 @@
+namespace media.lossless
+
+/// Request one owned packed YUV420P frame per presentation index, starting at zero.
+/// Emit an intra-only FFV1 Matroska stream into the caller's empty staging descriptor.
+/// The target path locates the private spool. The caller closes and publishes the output.
+pub fn render(width: u64, height: u64, count: u64, rate: media.Rate, target: str,
+              output: std.os.Fd, read: |u64| -> Vec<u8> fails E)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError, E } {
+    if count == 0 { fail Error { detail: "expected at least one video frame" } }
+    if !media.mux.fits(count, 0) { fail Error { detail: "Matroska packet limit exceeded" } }
+    let _ = video_stride(width, height)?
+    let spool = open_spool(target)?
+    defer std.sys.Fs.close_quiet(move spool)
+    let index = Packets.new(count)
+    let track = encode_frames(width, height, count, rate, spool, mut index, { i, _, mut pixels =>
+        // Release the previous allocation before requesting the next image.
+        pixels = std.bytes.Bytes.new()
+        pixels = std.bytes.Bytes.from_vec(read(i)?)
+    })?
+    index.emit(spool, [move track], rate.end_ms(count.to_u32()), output)?
+}

@@ -1,0 +1,64 @@
+namespace media.remux
+
+priv fn text_tag(kind: [u8], value: [u8]) -> mp4read.TrackTag {
+    mp4read.TrackTag { kind: std.slice.to_vec(kind), text: true, form: 1, value: std.slice.to_vec(value) }
+}
+
+test "global title and text tags retain the last nonempty supported value" {
+    let source = writer_source()?
+    source.tags = [
+        text_tag(b"\xa9nam", "Vídeo"), text_tag(b"\xa9ART", "first"),
+        text_tag(b"\xa9ART", "Ángela"), text_tag(b"\xa9ART", ""), text_tag(b"aART", "Band"),
+        text_tag(b"\xa9too", "old software"), text_tag(b"covr", [0xff]),
+        text_tag([0,0,0,1], "unknown"), text_tag(b"\xa9alb", "discarded")
+    ]
+    source.tags[8].text = false
+    let x = extras(source, 1000.0)?
+    assert x.title == "Vídeo" && x.tags.len() == 2
+    assert x.tags[0].name == "ARTIST" && x.tags[0].value == "Ángela"
+    assert x.tags[1].name == "ALBUM_ARTIST" && x.tags[1].value == "Band"
+    assert x.tags[0].track.is_none() && x.files.is_empty()
+}
+
+test "Nero chapter marks become adjacent intervals clipped to the selected duration" {
+    let source = writer_source()?
+    source.chapters = [
+        mp4read.TrackChapter { at: 0, title: b"Intro" },
+        mp4read.TrackChapter { at: 3750000, title: std.slice.to_vec(std.bytes.of_str("Finé · 東京")) },
+        mp4read.TrackChapter { at: 10000000, title: b"Later" }
+    ]
+    let x = extras(source, 750.125)?
+    assert x.chapters.len() == 2
+    assert x.chapters[0].uid == 1 && x.chapters[0].start_ns == 0 && x.chapters[0].end_ns == 375000000
+    assert x.chapters[1].uid == 2 && x.chapters[1].start_ns == 375000000 && x.chapters[1].end_ns == 750125000
+    assert x.chapters[1].title == "Finé · 東京"
+}
+
+test "malformed and oversized text fields refuse conversion" {
+    let source = writer_source()?
+    source.tags = [text_tag(b"\xa9nam", [0xff])]
+    assert (try extras(source, 1000.0)) is .Err
+    source.tags[0].value = [65, 0, 66]
+    assert (try extras(source, 1000.0)) is .Err
+    source.tags[0].value = [65u8 for _ in 0u64..65537]
+    assert (try extras(source, 1000.0)) is .Err
+    source.tags[0].value.truncate(65536)
+    assert extras(source, 1000.0)?.title.len() == 65536
+}
+
+test "duplicate, decreasing and overflowing chapter marks cannot corrupt the timeline" {
+    let source = writer_source()?
+    source.chapters = [
+        mp4read.TrackChapter { at: 10, title: b"First" },
+        mp4read.TrackChapter { at: 10, title: b"Second" }
+    ]
+    assert (try extras(source, 1000.0)) is .Err
+    source.chapters[1].at = 5
+    assert (try extras(source, 1000.0)) is .Err
+    source.chapters[1].at = std.u64.MAX
+    assert (try extras(source, 1000.0)) is .Err
+    source.chapters[1].at = 11
+    source.chapters[1].title = [0xff]
+    assert (try extras(source, 1000.0)) is .Err
+    assert (try extras(source, 0.0)) is .Err
+}

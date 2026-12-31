@@ -1,0 +1,9 @@
+Package {
+    name: "media.probe"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "mkvread", caps: [.Fs] }
+        Dep { name: "mp4read", caps: [.Fs] }
+    ]
+}

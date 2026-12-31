@@ -1,0 +1,45 @@
+namespace media.probe
+
+@derive(std.Json)
+pub struct Track {
+    pub number: u64
+    pub codec_id: str
+    pub packets: u64
+    pub width: u64
+    pub height: u64
+    pub sample_rate: u64
+    pub channels: u64
+    pub default_duration_ns: u64
+    pub ticks_per_second: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Container {
+    pub format_name: str
+    pub timecode_scale_ns: u64
+    pub streams: Vec<Track>
+}
+
+@derive(Show)
+pub struct Error { pub detail: str }
+
+/// Project the community reader's disk index without materializing packet data.
+pub fn inspect(path: str) -> Container needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let index = try { mkvread.open_webm(path)? } catch {
+        mkvread.Error { at, reason } => fail Error { detail: "Matroska byte $at: $reason" },
+        _ => ?,
+    }
+    let streams: Vec<Track> = []
+    for track in index.tracks {
+        streams.push(Track {
+            number: track.number, codec_id: track.codec.clone(), packets: track.frames.len()
+            width: track.width, height: track.height, default_duration_ns: track.default_ns
+            sample_rate: if track.kind == 2 { track.out_rate } else { 0u64 }
+            channels: if track.kind == 2 { track.channels } else { 0u64 }
+        })
+    }
+    Container {
+        format_name: if index.webm { "webm" } else { "matroska" }
+        timecode_scale_ns: index.scale_ns, streams: move streams
+    }
+}

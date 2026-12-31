@@ -1,0 +1,72 @@
+namespace media.lossless
+
+test "WAV lossless conversion preserves every integer bit and channel" {
+    for coding in [sound.Coding.Int16, .Int24, .Int32] {
+        for channels in 1u64..9 {
+            if channels > 2 && coding is .Int32 { continue }
+            let size = 17 * channels * coding.bytes()
+            let audio = sound.Wide {
+                rate: 44100, channels, mask: sound.default_mask(channels), coding
+                bytes: [(i * 193 + 17).to_u8() for i in 0u64..size]
+            }
+            let wave = sound.wide_to_wav(audio)?
+            let info = inspect_wav(wave)?
+            assert info.channels.to_u64() == channels && info.sample_rate == 44100
+            assert info.samples_per_channel == 17 && info.bits_per_sample.to_u64() == coding.bits()
+            let encoded = wav_to_flac(wave)?
+            assert inspect_flac(encoded)?.bits_per_sample == info.bits_per_sample
+            let restored = read_wav(flac_to_wav(encoded)?)?
+            assert restored.bytes == audio.bytes && restored.coding == coding
+            assert restored.mask == audio.mask && restored.rate == audio.rate
+        }
+    }
+}
+
+test "WAV probe handles odd-sized metadata and refuses duplicate sample chunks" {
+    let source = sound.pcm_to_wav([1, 2, 3, 4], 16000, 1)?
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(source[..12])
+    raw.push_bytes(b"JUNK")
+    raw.push_u32_le(3)
+    raw.push_bytes([1, 2, 3, 0])
+    raw.push_bytes(source[12..])
+    raw.put_u32_le(4, (raw.len() - 8).to_u32())
+    assert inspect_wav(raw)?.samples_per_channel == 2
+    assert wav_to_flac(raw)? == wav_to_flac(source)?
+    raw.push_bytes(source[36..])
+    raw.put_u32_le(4, (raw.len() - 8).to_u32())
+    assert (try inspect_wav(raw)) is .Err
+    assert (try wav_to_flac(raw)) is .Err
+}
+
+test "WAV integer conversion validates RIFF boundaries, format shape and extension" {
+    let source = sound.wide_to_wav(sound.Wide {
+        rate: 96000, channels: 1, mask: 4, coding: .Int24, bytes: [1, 2, 3]
+    })?
+    assert source.len() == 72 && source[71] == 0
+    assert inspect_wav(source)?.codec_name == "pcm_s24le"
+    for end in 0u64..source.len() {
+        assert (try inspect_wav(source[..end])) is .Err
+    }
+    for i in [0u64, 4, 8, 16, 20, 22, 24, 28, 32, 34, 36, 38, 40, 44, 60, 64] {
+        let copy = source.clone()
+        copy[i] = copy[i] ^ 1
+        assert (try inspect_wav(copy)) is .Err
+    }
+    // Even an accurate outer size cannot make a missing pad byte valid.
+    source.truncate(71)
+    source[4] = 63
+    assert (try inspect_wav(source)) is .Err
+}
+
+test "WAV float is probeable but never silently reduced to FLAC integer audio" {
+    let floating = sound.wide_to_wav(sound.Wide {
+        rate: 48000, channels: 1, mask: 4, coding: .Float32, bytes: [0, 0, 0, 0]
+    })?
+    assert inspect_wav(floating)?.codec_name == "pcm_f32le"
+    assert (try wav_to_flac(floating)) is .Err
+    let surround = sound.wide_to_wav(sound.Wide {
+        rate: 48000, channels: 3, mask: 7, coding: .Int32, bytes: [0u8 for _ in 0u64..12]
+    })?
+    assert (try wav_to_flac(surround)) is .Err
+}

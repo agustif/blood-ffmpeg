@@ -1,0 +1,8 @@
+Package {
+    name: "mkvread"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "ffv1", source: .Blood }
+        Dep { name: "mp4read", caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,36 @@
+namespace media.decode
+
+/// Matroska stores the AVC configuration directly in CodecPrivate and the
+/// length-prefixed pictures in file order. Timestamps are already nanoseconds.
+fn mkv_avc(file: mkvread.Mkv, track: u64, output: std.os.Fd) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let t = file.tracks[track]
+    if t.kind != 1 || t.codec != "V_MPEG4/ISO/AVC" { fail Error { detail: "expected a Matroska AVC video track" } }
+    let config = try { avchead.parse(t.private)? } catch {
+        avchead.Error { reason } => fail Error { detail: "Matroska avcC: $reason" },
+    }
+    if config.width != t.width || config.height != t.height {
+        fail Error { detail: "Matroska AVC track and SPS dimensions disagree" }
+    }
+    check_avc_layout(config)?
+    let slots = mkv_avc_slots(t)?
+    decode_avc(t.private, config, slots, output, { i => mkv_packet(file, track, i)? })?
+}
+
+fn mkv_avc_slots(t: mkvread.MkvTrack) -> Vec<u64> fails { Error } {
+    let n = t.frames.len()
+    if n == 0 || n > AVC_MAX_FRAMES { fail Error { detail: "invalid Matroska AVC frame count" } }
+    if !t.frames[0].key || t.delay_ns != 0 || t.preroll_ns != 0 {
+        fail Error { detail: "expected a Matroska AVC sync start without codec delay or preroll" }
+    }
+    let pts = Vec.with_capacity<i64>(n)
+    for i in 0..n {
+        let frame = t.frames[i]
+        // The reader restores the stripped header before passing bytes to AVC.
+        check_avc_packet(i, frame.size.checked_add(t.strip.len()) ?? std.u64.MAX)?
+        if frame.more_size != 0 || frame.discard_ns != 0 {
+            fail Error { detail: "unsupported Matroska AVC block additions or discard padding at frame $i" }
+        }
+        pts.push(frame.time_ns.to_i64())
+    }
+    presentation_slots(pts)?
+}

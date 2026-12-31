@@ -1,0 +1,53 @@
+namespace media.decode
+
+/// Two independently encoded, silent AAC-LC stereo access units, no ADTS.
+priv fn silent_aac() -> mp4read.TrackFile fails { mp4read.Error } {
+    let t = mp4read.TrackInfo {
+        sound: true, scale: 48000, language: 0, name: [], entry: [], kind: b"mp4a"
+        setup: [0, 0, 0, 0, 3, 22, 0, 1, 0, 4, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 2, 0x11, 0x90]
+        setup_kind: b"esds", rate: 48000, channels: 2, pcm: .None, mask: 0
+        matrix: [], shown_width: 0, shown_height: 0, enabled: true
+        spans: [mp4read.Span { at: 0, size: 6 }, mp4read.Span { at: 6, size: 6 }]
+        deltas: [1024, 896], shifts: [], keys: [], wait: 0, start: 1024, length: 896
+    }
+    mp4read.track_held(move t, [0x21, 0x10, 0, 0, 0, 0x1c, 0x21, 0x10, 0, 0, 0, 0x1c])?
+}
+
+test "AAC PCM omits the priming packet and trims a partial final block once" {
+    provide { std.sys.MemFs } {
+        let fd = std.sys.Fs.open("/audio", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        decode_audio(silent_aac()?, fd)?
+        let pcm = std.sys.Fs.read("/audio")?
+        assert pcm.len() == 896 * 2 * 2
+        for byte in pcm { assert byte == 0 }
+    }
+}
+
+test "AAC extraction refuses absent, ambiguous and disabled tracks" {
+    provide { std.sys.MemFs } {
+        let fd = std.sys.Fs.open("/audio", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let f = silent_aac()?
+        f.tracks[0].enabled = false
+        assert try { decode_audio(f, fd)?; false } catch { Error { .. } => true, _ => ? }
+        f.tracks[0].enabled = true
+        let second = f.tracks[0].clone()
+        f.tracks.push(move second)
+        assert try { decode_audio(f, fd)?; false } catch { Error { .. } => true, _ => ? }
+        f.tracks.clear()
+        assert try { decode_audio(f, fd)?; false } catch { Error { .. } => true, _ => ? }
+        assert std.sys.Fs.size(fd)? == 0
+    }
+}
+
+test "AAC extraction validates even a completely trimmed priming packet" {
+    provide { std.sys.MemFs } {
+        let fd = std.sys.Fs.open("/audio", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let f = silent_aac()?
+        f.tracks[0].spans[0].size = 1
+        assert try { decode_audio(f, fd)?; false } catch { Error { .. } => true, _ => ? }
+        assert std.sys.Fs.size(fd)? == 0
+    }
+}

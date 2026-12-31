@@ -1,0 +1,47 @@
+--- a/vendor/mkvwrite/src/tracks.blood
++++ b/vendor/mkvwrite/src/tracks.blood
+@@ -69,3 +69,3 @@
+     pub discard_ns: u64
+-    /// BlockDuration. Needs `key`. Zero leaves it out, and the track's default applies.
++    /// BlockDuration. Zero leaves it out, and the track's default applies.
+     pub duration_ms: u64
+@@ -73,5 +73,4 @@
+     pub more_len: u64 = 0
+-    /// How long before this frame the one lies that it needs. Only for frames with `more_len` that are
+-    /// not `key`.
+-    pub needs_ms: u64 = 0
++    /// Current timestamp minus referenced timestamp. Negative for a later presentation.
++    pub needs_ms: i64 = 0
+ }
+@@ -120,4 +119,4 @@
+ /// One cluster at a time. The caller owns both file descriptors.
+-pub fn prepare(tracks: [TrackInfo], frames: [FrameInfo], end_ms: f64) -> GenPlan fails { TrackError } {
+-    gen_plan(tracks,frames,end_ms,Extras.none())?
++pub fn prepare(tracks: [TrackInfo], frames: [FrameInfo], end_ms: f64, extras: Extras = Extras {}) -> GenPlan fails { TrackError } {
++    gen_plan(tracks,frames,end_ms,extras)?
+ }
+@@ -169,5 +168,10 @@
+             if tracks[f.track].additions.is_empty() { fail TrackError { reason: "packet $i has additions that its track does not" } }
+-            if !f.key && (f.needs_ms == 0 || f.needs_ms > GEN_REACH_MS) { fail TrackError { reason: "packet $i does not say what it needs" } }
++            if !f.key && (f.needs_ms <= 0 || f.needs_ms > GEN_REACH_MS.to_i64()) { fail TrackError { reason: "packet $i does not say what it needs" } }
++        }
++        if f.duration_ms != 0 && !f.key &&
++            (tracks[f.track].kind != 1 || !seen[f.track] || f.needs_ms == 0 ||
++             f.needs_ms < -GEN_REACH_MS.to_i64() || f.needs_ms > GEN_REACH_MS.to_i64() ||
++             f.needs_ms != f.time_ms.to_i64() - last[f.track].to_i64()) {
++            fail TrackError { reason: "packet $i requires a valid previous video reference for its duration" }
+         }
+-        if f.duration_ms != 0 && !f.key { fail TrackError { reason: "packet $i cannot carry a duration" } }
+         if tracks[f.track].kind == 2 && seen[f.track] && f.time_ms < last[f.track] {
+@@ -301,4 +305,4 @@
+ 
+-/// Bytes of a ReferenceBlock's number, which is negative, so its top bit is set.
+-priv fn gen_needs_len(f: FrameInfo) -> u64 { if f.needs_ms <= 128 { 1 } else if f.needs_ms <= 32768 { 2 } else { 3 } }
++/// ReferenceBlock stores the signed inverse of needs_ms. Validation bounds it to ±30000.
++priv fn gen_needs_len(f: FrameInfo) -> u64 { if f.needs_ms >= -127 && f.needs_ms <= 128 { 1 } else { 2 } }
+ 
+@@ -345,3 +349,3 @@
+         push_header(mut out, 0xFB, n)
+-        push_be(mut out, (1u64 << (8 * n)) - f.needs_ms, n)
++        push_be(mut out, (-f.needs_ms).to_u64(), n)
+     }

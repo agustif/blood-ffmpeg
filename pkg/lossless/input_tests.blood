@@ -1,0 +1,51 @@
+namespace media.lossless
+
+test "input units replace old bytes and discard a short final read" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/source", b"abcdefgh")?
+        let fd = std.sys.Fs.open("/source", .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let before = input_size(fd)?
+        assert before.len == 8
+        let data = std.bytes.Bytes.with_capacity(64)
+        let cap = data.cap()
+        read_unit(fd, 4, 4, mut data)?
+        assert std.bytes.eq(data, b"efgh")
+        read_unit(fd, 0, 3, mut data)?
+        assert std.bytes.eq(data, b"abc") && data.cap() == cap
+        assert try { read_unit(fd, 6, 3, mut data)?; false } catch { Error { .. } => true, _ => ? }
+        assert data.len() == 0 && data.cap() == cap
+        unchanged(fd, before)?
+    }
+}
+
+test "input validation rejects a directory and an empty file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/dir")?
+        std.sys.Fs.write("/empty", [])?
+        for path in ["/dir", "/empty"] {
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert try { let _ = input_size(fd)?; false } catch { Error { .. } => true, _ => ? }
+        }
+    }
+}
+
+test "input identity, length and modification time are checked independently" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/a", b"same")?
+        std.sys.Fs.write("/b", b"same")?
+        let a = std.sys.Fs.open("/a", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move a)
+        let b = std.sys.Fs.open("/b", .Read)?
+        defer std.sys.Fs.close_quiet(move b)
+        let before = input_size(a)?
+        std.sys.Fs.set_times_fd(b, .Omit, .At { value: before.modified })?
+        assert try { unchanged(b, before)?; false } catch { Error { .. } => true, _ => ? }
+        std.sys.Fs.set_times_fd(a, .Omit, .At { value: std.time.Timestamp { ns: 12345 } })?
+        assert try { unchanged(a, before)?; false } catch { Error { .. } => true, _ => ? }
+        std.sys.Fs.truncate(a, 2)?
+        std.sys.Fs.set_times_fd(a, .Omit, .At { value: before.modified })?
+        assert try { unchanged(a, before)?; false } catch { Error { .. } => true, _ => ? }
+    }
+}

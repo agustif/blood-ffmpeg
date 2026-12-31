@@ -1,0 +1,43 @@
+namespace media.lossless
+
+test "replacing the raw input path never switches the held descriptor to the new file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/source", b"AAAABBBB")?
+        let fd = std.sys.Fs.open("/source", .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let before = input_size(fd)?
+        let data = std.bytes.Bytes.new()
+        read_unit(fd, 0, 4, mut data)?
+        assert std.bytes.eq(data, b"AAAA")
+
+        std.sys.Fs.write("/replacement", b"CCCCDDDD")?
+        std.sys.Fs.rename("/replacement", "/source")?
+        assert std.sys.Fs.stat("/source")?.file_id() != before.file_id()
+        assert std.sys.Fs.read_text("/source")? == "CCCCDDDD"
+        read_unit(fd, 4, 4, mut data)?
+        assert std.bytes.eq(data, b"BBBB")
+        unchanged(fd, before)?
+    }
+}
+
+test "truncating the held file between raw blocks clears the partial unit and fails final validation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/source", b"AAAABBBB")?
+        let fd = std.sys.Fs.open("/source", .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let before = input_size(fd)?
+        let data = std.bytes.Bytes.new()
+        read_unit(fd, 0, 4, mut data)?
+        assert std.bytes.eq(data, b"AAAA")
+
+        let writer = std.sys.Fs.open("/source", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move writer)
+        std.sys.Fs.truncate(writer, 6)?
+        assert try { read_unit(fd, 4, 4, mut data)?; false } catch {
+            Error { detail } => detail == "short input at byte 4: expected 4 bytes, read 2",
+            _ => ?,
+        }
+        assert data.len() == 0
+        assert try { unchanged(fd, before)?; false } catch { Error { .. } => true, _ => ? }
+    }
+}

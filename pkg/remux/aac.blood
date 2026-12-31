@@ -1,0 +1,104 @@
+namespace media.remux
+
+/// Bloodmpeg 3921a51 app/mkv_tracks.blood (mka_asc), scoped to each parent.
+/// mp4read.TrackFile.audio also reads all payloads. Stream copy only needs setup.
+priv fn aac_descriptor(data: [u8], kind: u8) -> Option<[u8]> {
+    let r = std.bytes.Reader.new(data)
+    if r.u8()? != kind { return .None }
+    let size: u64 = 0
+    for _ in 0..4 {
+        let b = r.u8()?
+        size = size * 128 + (b & 127).to_u64()
+        if b < 128 {
+            if size > r.remaining() { return .None }
+            return .Some(data[r.pos()..r.pos() + size])
+        }
+    }
+    .None
+}
+
+priv fn aac_config(esds: [u8]) -> Option<[u8]> {
+    if esds.len() < 4 || !std.bytes.eq(esds[..4], [0, 0, 0, 0]) { return .None }
+    let stream = aac_descriptor(esds[4..], 3)?
+    // Only the ordinary MP4 ES_Descriptor, without a URL, dependency or OCR.
+    if stream.len() < 3 || stream[2] >= 32 { return .None }
+    let decoder = aac_descriptor(stream[3..], 4)?
+    if decoder.len() < 13 || decoder[0] != 0x40 || decoder[1] >> 2 != 5 { return .None }
+    aac_descriptor(decoder[13..], 5)
+}
+
+/// Match Bloodmpeg's mp4read.sound_format for indexed rates and channel layouts.
+/// Mono AAC commonly has a two-channel sample entry. The ASC defines the layout.
+pub fn aac_layout(config: [u8]) -> Option<(u64, u64)> {
+    if config.len() != 2 && config.len() != 5 { return .None }
+    // FFmpeg can include the backwards-compatible sync extension with SBR off.
+    if config.len() == 5 && !std.bytes.eq(config[2..], [0x56, 0xe5, 0]) { return .None }
+    if config[0] >> 3 != 2 || config[1] & 7 != 0 { return .None }
+    let rates: [u64; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+    let index = ((config[0] & 7) * 2 + (config[1] >> 7)).to_u64()
+    let layout = ((config[1] >> 3) & 15).to_u64()
+    if index >= rates.len() || layout == 0 || layout > 7 { return .None }
+    .Some((rates[index], if layout == 7 { 8u64 } else { layout }))
+}
+
+/// The playable interval is [t.start, end) in samples per channel.
+pub struct AacProfile {
+    pub rate: u64
+    pub channels: u64
+    pub end: u64
+    pub config: Vec<u8>
+}
+
+/// Share the exact MP4 edit boundaries between packet copy and PCM extraction.
+/// Adapted from convert.sh 68eb087 src/remux.blood and Bloodmpeg trackfeed.blood.
+pub fn aac_profile(t: mp4read.TrackInfo) -> AacProfile fails { Error } {
+    if !t.sound || !std.bytes.eq(t.kind, b"mp4a") || !std.bytes.eq(t.setup_kind, b"esds") {
+        fail Error { detail: "expected AAC-LC audio" }
+    }
+    let .Some(config) = aac_config(t.setup) else { fail Error { detail: "invalid AAC descriptors" } }
+    let .Some((rate, channels)) = aac_layout(config) else {
+        fail Error { detail: "expected AAC-LC with indexed rate, standard channels and 1024-sample frames" }
+    }
+    if t.scale != rate || t.wait != 0 || t.early != 0 || t.start > 1024 || !t.shifts.is_empty() {
+        fail Error { detail: "unsupported AAC clock, edit or priming" }
+    }
+    let n = t.spans.len()
+    if n == 0 || n > media.mux.MAX_PACKETS || t.deltas.len() != n {
+        fail Error { detail: "invalid AAC packet count" }
+    }
+    for i in 0..n {
+        let d = t.deltas[i]
+        if t.spans[i].size == 0 || d == 0 || d > 1024 || (i + 1 < n && d != 1024) {
+            fail Error { detail: "invalid AAC packet or duration at sample $i" }
+        }
+    }
+    let last = (n - 1) * 1024
+    let end = last + t.deltas[n - 1]
+    if end <= t.start { fail Error { detail: "AAC edit removes all samples" } }
+    if t.length > 0 { end = t.start + std.num.min(t.length, end - t.start) }
+    if end <= last { fail Error { detail: "AAC edit removes whole tail packets" } }
+    AacProfile { rate, channels, end, config: std.slice.to_vec(config) }
+}
+
+/// Retain the priming packet at zero. CodecDelay shifts the entire coded timeline.
+fn audio(t: mp4read.TrackInfo, track: u64, mut frames: Vec<mkvwrite.FrameInfo>) -> (mkvwrite.TrackInfo, f64) fails { Error } {
+    let AacProfile { rate, channels, end, config } = aac_profile(t)?
+    let n = t.spans.len()
+    let last = (n - 1) * 1024
+    // The final sample table delta can already exclude the edit's padding.
+    let trim = ((last + 1024 - end) * 1000000000 + rate / 2) / rate
+    let step = (1024000000000u64 + rate / 2) / rate
+    let delay = (t.start * 1000000000 + rate / 2) / rate
+    for i in 0..n {
+        let discard_ns = if i + 1 == n { trim } else { 0u64 }
+        frames.push(mkvwrite.FrameInfo {
+            track, time_ms: (i * 1024000 + rate / 2) / rate, len: t.spans[i].size, key: true
+            discard_ns, duration_ms: if discard_ns == 0 { 0u64 } else { (step + 500000) / 1000000 }
+        })
+    }
+    let info = mkvwrite.TrackInfo {
+        kind: 2, codec: "A_AAC", private: move config, width: 0, height: 0
+        rate, channels, bit_depth: 0, default_ns: step, delay_ns: delay, preroll_ns: 0
+    }
+    (move info, (end - t.start).to_f64() * 1000.0 / rate.to_f64())
+}

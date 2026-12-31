@@ -1,0 +1,100 @@
+--- a/vendor/mp4read/src/tracks.blood
++++ b/vendor/mp4read/src/tracks.blood
+@@ -117,6 +117,8 @@
+     /// them to `tracks`. The titles of chapters are not among them, and neither are damaged ones,
+     /// because the pictures and the sound do not depend on them.
+     pub others: Vec<TrackInfo> = []
++    /// Referenced text tracks stay separate from media and selectable subtitles.
++    pub chapter_tracks: Vec<TrackInfo> = []
+     pub tags: Vec<TrackTag>
+     pub chapters: Vec<TrackChapter>
+     /// Whether the file is a QuickTime file.
+@@ -157,11 +159,11 @@
+         (d, moov, base)
+     }
+     let file = try { track_all(d, moov, seen.len, place.quicktime)? } catch { e => fail in_file(e, base) }
+-    let TrackParts { tracks, others, tags, chapters } = move file
++    let TrackParts { tracks, others, chapter_tracks, tags, chapters } = move file
+     if fragmented { for i in 0..tracks.len() { track_late(mut tracks[i]) } }
+     // The index that is made from fragments has no subtitles.
+     let others: Vec<TrackInfo> = if fragmented { [] } else { others }
+-    TrackFile { tracks, others, tags, chapters, quicktime: place.quicktime, len: seen.len, path: path.clone(), seen: .Some(seen), held: [] }
++    TrackFile { tracks, others, chapter_tracks, tags, chapters, quicktime: place.quicktime, len: seen.len, path: path.clone(), seen: .Some(seen), held: [] }
+ }
+ 
+ /// Sound that does not come from an MP4 or MOV file, held in memory. The spans of `info` count from
+@@ -208,6 +210,7 @@
+ }
+ 
+ /// The moov box and the kind of file.
++@derive(Copy)
+ priv struct TrackPlace {
+     moov: Atom
+     quicktime: bool
+@@ -254,6 +257,7 @@
+ priv struct TrackParts {
+     tracks: Vec<TrackInfo>
+     others: Vec<TrackInfo>
++    chapter_tracks: Vec<TrackInfo>
+     tags: Vec<TrackTag>
+     chapters: Vec<TrackChapter>
+ }
+@@ -276,6 +280,7 @@
+     let movie_scale = timescale(d, need(d, moov, "mvhd")?)?
+     let tracks: Vec<TrackInfo> = []
+     let others: Vec<TrackInfo> = []
++    let chapter_tracks: Vec<TrackInfo> = []
+     let titles = track_titles(d, moov)
+     // No sample may use bytes that another one has, so this counts down what is left of the file.
+     let left = len
+@@ -289,7 +294,9 @@
+         if count > MAX_TRACKS { fail Error { at: a.at, reason: "too many tracks" } }
+         let kind = handler(d, a)?
+         if kind == tag("sbtl") || kind == tag("text") || kind == tag("subt") || kind == tag("tmcd") {
+-            if track_other(d, a, kind, movie_scale, len, titles) is .Some(t) { others.push(move t) }
++            if track_other(d, a, kind, movie_scale, len, titles) is .Some((t, chapter)) {
++                if chapter { chapter_tracks.push(move t) } else { others.push(move t) }
++            }
+             continue
+         }
+         if kind != tag("vide") && kind != tag("soun") { continue }
+@@ -303,7 +310,7 @@
+         track_strings(d, udta, mut tags)
+         if track_child(d, udta, 0, "meta") is .Some(meta) { track_items(d, meta, mut tags) }
+     }
+-    TrackParts { tracks, others, tags, chapters }
++    TrackParts { tracks, others, chapter_tracks, tags, chapters }
+ }
+ 
+ /// The ids of the tracks that hold the titles of chapters.
+@@ -323,17 +330,17 @@
+     out
+ }
+ 
+-/// A track of subtitles or time codes, or none when it is damaged or holds the titles of chapters.
+-priv fn track_other(d: [u8], trak: Atom, kind: u64, movie_scale: u64, len: u64, titles: [u64]) -> Option<TrackInfo> {
++/// A readable auxiliary track and whether a chapter reference names it.
++priv fn track_other(d: [u8], trak: Atom, kind: u64, movie_scale: u64, len: u64, titles: [u64]) -> Option<(TrackInfo, bool)> {
+     let left = len
+     try {
+         let tkhd = need(d, trak, "tkhd")?
+         let id = field(d, tkhd, if wide(d, tkhd)? { 20 } else { 12 }, 4)?
+-        for title in titles { if title == id { return .None } }
++        let chapter = for title in titles { if title == id { break true } } else { false }
+         let hdlr = need(d, need(d, trak, "mdia")?, "hdlr")?
+         let handler = std.slice.to_vec(d[hdlr.start + 8..hdlr.start + 12])
+         let t = track_read(d, trak, kind, movie_scale, len, mut left)?
+-        .Some(TrackInfo { handler, ..t })
++        .Some((TrackInfo { handler, ..t }, chapter))
+     } catch { Error { .. } => .None }
+ }
+ 
+@@ -405,7 +412,7 @@
+     // An edit may go on after the last sample, and then its length says nothing.
+     t.length = track_scaled(std.num.min(edit.length, movie_scale * MAX_TRACK_TIME), movie_scale, scale)
+     let total: u64 = 0
+-    for d in t.deltas { total += d }
++    for delta in t.deltas { total += delta }
+     if total / scale > MAX_TRACK_TIME { fail Error { at: mdhd.at, reason: "track is too long" } }
+     t
+ }

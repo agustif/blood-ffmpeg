@@ -1,0 +1,38 @@
+namespace media.decode
+
+fn open_mkv(path: str) -> mkvread.Mkv needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    try { mkvread.open_mkv(path)? } catch {
+        mkvread.Error { at, reason } => fail Error { detail: "Matroska byte $at: $reason" },
+        _ => ?,
+    }
+}
+
+/// Keep track selection separate from packet layout. Never silently choose
+/// between multiple tracks of the requested type.
+fn select_mkv(file: mkvread.Mkv, kind: u64) -> u64 fails { Error } {
+    let pick = file.tracks.len()
+    for i in 0..file.tracks.len() {
+        let t = file.tracks[i]
+        if t.kind != kind { continue }
+        if pick != file.tracks.len() { fail Error { detail: "ambiguous Matroska track selection" } }
+        if t.frames.is_empty() { fail Error { detail: "empty Matroska track" } }
+        if kind == 1 && !t.projection.is_empty() { fail Error { detail: "raw output does not apply video projections" } }
+        pick = i
+    }
+    if pick == file.tracks.len() { fail Error { detail: "requested track missing from Matroska input" } }
+    pick
+}
+
+fn mkv_packet(file: mkvread.Mkv, track: u64, i: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let t = file.tracks[track]
+    let frame = t.frames[i]
+    let size = frame.size.checked_add(t.strip.len()) ?? std.u64.MAX
+    if size == 0 || size > media.mux.MAX_PACKET_BYTES || frame.more_size != 0 {
+        fail Error { detail: "unsupported Matroska packet size or block additions at packet $i" }
+    }
+    try { file.packet(track, i)? } catch {
+        mkvread.Error { at, reason } => fail Error { detail: "Matroska packet $i at byte $at: $reason" },
+        _ => ?,
+    }
+}

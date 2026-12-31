@@ -1,0 +1,27 @@
+namespace media
+
+@derive(Copy, Show)
+pub struct InvalidRate {}
+
+/// Restrict this profile to rates representable on the writer's millisecond clock.
+@derive(Copy)
+pub struct Rate { priv base: timeline.Timebase }
+
+pub fn Rate.new(n: u64, d: u64) -> Rate fails { InvalidRate } {
+    if n > 1000000 || d > 1000000 || n < d || n > 1000 * d { fail InvalidRate {} }
+    let base = try { timeline.Timebase.new(n, d)? } catch {
+        timeline.Error.Timeline { .. } => fail InvalidRate {},
+    }
+    Rate { base }
+}
+
+/// Round each absolute timestamp once. A u32 frame index at >=1 fps fits in u64 ns.
+pub fn Rate.pts_ms(r: Rate, index: u32) -> u64 {
+    (r.base.frame_to_ns(index.to_u64()) + timeline.NS_PER_MS / 2) / timeline.NS_PER_MS
+}
+
+pub fn Rate.duration_ns(r: Rate) -> u64 { r.base.frame_step_ns() }
+
+pub fn Rate.end_ms(r: Rate, frames: u32) -> f64 {
+    r.base.frame_to_ns(frames.to_u64()).to_f64() / timeline.NS_PER_MS.to_f64()
+}

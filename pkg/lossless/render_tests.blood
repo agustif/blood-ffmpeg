@@ -1,0 +1,90 @@
+namespace media.lossless
+
+test "render produces the same Matroska bytes as raw YUV at fractional frame rates" {
+    provide { std.sys.MemFs } {
+        let pixels: Vec<u8> = [(i / 384).to_u8() for i in 0u64..1152]
+        std.sys.Fs.write("/source.yuv", pixels)?
+        let rate = media.Rate.new(30000, 1001)?
+        let raw = Raw { width: 16, height: 16, rate, video: "/source.yuv", audio: .None }
+        let direct = std.sys.Fs.open("/direct", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move direct)
+        encode(raw, "/direct", direct)?
+        let output = std.sys.Fs.open("/rendered", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move output)
+        let calls: Vec<u64> = []
+        render(16, 16, 3, rate, "/rendered", output, { i =>
+            calls.push(i)
+            Vec.filled<u8>(384, i.to_u8())
+        })?
+        assert calls == [0u64, 1, 2]
+        assert std.sys.Fs.size(output)? > 0
+        assert std.sys.Fs.read("/direct")? == std.sys.Fs.read("/rendered")?
+        assert std.sys.Fs.list("/")?.len() == 3
+    }
+}
+
+test "render rejects count and geometry before opening its spool or reading frames" {
+    provide { std.sys.MemFs } {
+        let rate = media.Rate.new(25, 1)?
+        let output = std.sys.Fs.open("/out", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move output)
+        for (width, count) in [(16u64, 0u64), (16, media.mux.MAX_PACKETS + 1), (17, 1)] {
+            let refused = try {
+                render(width, 16, count, rate, "/missing/out", output, { _ =>
+                    assert false
+                    Vec.new<u8>()
+                })?
+                false
+            } catch {
+                Error { .. } => true,
+                _ => ?,
+            }
+            assert refused
+        }
+        assert std.sys.Fs.size(output)? == 0
+    }
+}
+
+test "render stops on short or oversized callback frames before writing a container" {
+    provide { std.sys.MemFs } {
+        let rate = media.Rate.new(25, 1)?
+        let output = std.sys.Fs.open("/out", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move output)
+        for wrong in [383u64, 385] {
+            let refused = try {
+                render(16, 16, 3, rate, "/out", output, { i =>
+                    assert i <= 1
+                    Vec.filled<u8>(if i == 0 { 384u64 } else { wrong }, 0)
+                })?
+                false
+            } catch {
+                Error { detail } => detail.contains("frame 1"),
+                _ => ?,
+            }
+            assert refused
+        }
+        assert std.sys.Fs.size(output)? == 0
+        assert std.sys.Fs.list("/")?.len() == 1
+    }
+}
+
+test "render preserves caller failures and discards spooled frames before publication" {
+    provide { std.sys.MemFs } {
+        let rate = media.Rate.new(25, 1)?
+        let output = std.sys.Fs.open("/out", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move output)
+        let stopped = try {
+            render(16, 16, 3, rate, "/out", output, { i =>
+                if i == 1 { fail std.Malformed { at: i } }
+                Vec.filled<u8>(384, 0)
+            })?
+            false
+        } catch {
+            std.Malformed { at } => at == 1,
+            _ => ?,
+        }
+        assert stopped
+        assert std.sys.Fs.size(output)? == 0
+        assert std.sys.Fs.list("/")?.len() == 1
+    }
+}

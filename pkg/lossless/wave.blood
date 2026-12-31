@@ -1,0 +1,121 @@
+namespace media.lossless
+
+/// Borrow sample bytes for probes and lossless mono/stereo encoding.
+@derive(Copy)
+priv struct WaveSpan { shape: sound.Shape, start: u64, length: u64 }
+
+/// sound.wav_shape validates fmt, block alignment, coding and the first data chunk.
+/// Also check the complete RIFF boundary and later chunks. A second data chunk
+/// would otherwise silently disappear. Adapted from convert.sh 68eb087 src/audio.blood.
+priv fn wave_span(data: [u8]) -> WaveSpan fails { Error } {
+    if data.len() > INPUT_LIMIT { fail Error { detail: "WAV exceeds 256 MiB" } }
+    let shape = try { sound.wav_shape(data)? } catch {
+        e => fail Error { detail: "WAV header: $e" },
+    }
+    if std.bytes.load_u32_le(data, 4).to_u64() + 8 != data.len() {
+        fail Error { detail: "WAV requires an exact RIFF length" }
+    }
+    let at: u64 = 12
+    let chunks: u64 = 0
+    let start: u64 = 0
+    let length: u64 = 0
+    while at < data.len() {
+        if data.len() - at < 8 || chunks == 65536 { fail Error { detail: "bad WAV chunk header at $at" } }
+        let kind = data[at..at + 4]
+        let n = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let body = at + 8
+        if n + n % 2 > data.len() - body { fail Error { detail: "truncated WAV chunk or padding at $at" } }
+        if std.bytes.eq(kind, b"fmt ") {
+            if start != 0 || n < 16 { fail Error { detail: "bad WAV format chunk at $at" } }
+            let bytes_per_second = shape.rate * shape.channels * shape.coding.bytes()
+            if std.bytes.load_u32_le(data, body + 8).to_u64() != bytes_per_second {
+                fail Error { detail: "inconsistent WAV byte rate" }
+            }
+            if std.bytes.load_u16_le(data, body) == 65534 {
+                if n < 40 || std.bytes.load_u16_le(data, body + 16) != 22 {
+                    fail Error { detail: "bad WAV extensible format size" }
+                }
+                let mask = std.bytes.load_u32_le(data, body + 20).to_u64()
+                if mask != 0 && mask != shape.mask {
+                    fail Error { detail: "WAV speaker mask disagrees with channel count" }
+                }
+            }
+        } else if std.bytes.eq(kind, b"data") {
+            if start != 0 { fail Error { detail: "multiple WAV data chunks" } }
+            start = body
+            length = n
+        }
+        chunks += 1
+        at = body + n + n % 2
+    }
+    WaveSpan { shape, start, length }
+}
+
+pub fn inspect_wav(data: [u8]) -> AudioInfo fails { Error } {
+    let span = wave_span(data)?
+    let s = span.shape
+    let codec_name = match s.coding {
+        .Int16 => "pcm_s16le", .Int24 => "pcm_s24le", .Int32 => "pcm_s32le", .Float32 => "pcm_f32le",
+    }
+    AudioInfo {
+        codec_name, sample_rate: s.rate.to_u32(), channels: s.channels.to_u8()
+        bits_per_sample: s.coding.bits().to_u8(), samples_per_channel: span.length / (s.channels * s.coding.bytes())
+    }
+}
+
+fn read_wav(data: [u8]) -> sound.Wide fails { Error } {
+    let span = wave_span(data)?
+    wave_samples(data, span)
+}
+
+priv fn wave_samples(data: [u8], span: WaveSpan) -> sound.Wide {
+    let s = span.shape
+    sound.Wide {
+        rate: s.rate, channels: s.channels, mask: s.mask, coding: s.coding
+        bytes: std.slice.to_vec(data[span.start..span.start + span.length])
+    }
+}
+
+/// Preserve integer samples, including the low byte of 32-bit PCM. The community
+/// wide_to_flac path preserves multichannel masks but narrows 32-bit samples to 24.
+pub fn wav_to_flac(data: [u8]) -> Vec<u8> fails { Error } {
+    let span = wave_span(data)?
+    let s = span.shape
+    if s.coding is .Float32 { fail Error { detail: "lossless FLAC conversion requires integer WAV samples" } }
+    if s.channels > 2 {
+        if s.coding is .Int32 { fail Error { detail: "32-bit WAV conversion requires mono or stereo" } }
+        return try { sound.wide_to_flac(wave_samples(data, span))? } catch {
+            e => fail Error { detail: "multichannel WAV to FLAC: $e" },
+        }
+    }
+    if s.mask != sound.default_mask(s.channels) { fail Error { detail: "nonstandard mono or stereo speaker mask" } }
+    let format = flac.Format {
+        sample_rate: s.rate.to_u32(), channels: s.channels.to_u8(), bits_per_sample: s.coding.bits().to_u8()
+    }
+    try { flac.encode(format, data[span.start..span.start + span.length])? } catch {
+        e => fail Error { detail: "WAV to FLAC: $e" },
+    }
+}
+
+pub fn flac_to_wav(data: [u8]) -> Vec<u8> fails { Error } {
+    if data.len() > INPUT_LIMIT { fail Error { detail: "FLAC input exceeds 256 MiB" } }
+    let info = inspect_flac(data)?
+    let audio = if info.bits_per_sample == 32 {
+        if info.channels > 2 { fail Error { detail: "32-bit FLAC conversion requires mono or stereo" } }
+        let decoded = try { flac.decode(data, sound.WIDE_LIMIT)? } catch {
+            e => fail Error { detail: "FLAC decode: $e" },
+        }
+        let channels = info.channels.to_u64()
+        sound.Wide {
+            rate: info.sample_rate.to_u64(), channels, mask: sound.default_mask(channels)
+            coding: .Int32, bytes: decoded.pcm_le
+        }
+    } else {
+        try { sound.wide_from_flac(data)? } catch {
+            e => fail Error { detail: "FLAC decode: $e" },
+        }
+    }
+    try { sound.wide_to_wav(audio)? } catch {
+        e => fail Error { detail: "WAV encode: $e" },
+    }
+}

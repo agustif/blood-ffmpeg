@@ -1,0 +1,40 @@
+namespace media.lossless
+
+/// Fixed raw PCM contract shared by the standalone and container encoders.
+fn stereo() -> flac.Format {
+    flac.Format { sample_rate: 48000, channels: 2, bits_per_sample: 16 }
+}
+
+pub fn pcm_to_flac(pcm: [u8]) -> Vec<u8> fails { Error } {
+    try { flac.encode(stereo(), pcm)? } catch {
+        e => fail Error { detail: "FLAC encode: $e" },
+    }
+}
+
+pub fn flac_to_pcm(data: [u8], max_bytes: u64) -> Vec<u8> fails { Error } {
+    let decoded = try { flac.decode(data, max_bytes)? } catch {
+        e => fail Error { detail: "FLAC decode: $e" },
+    }
+    if decoded.format != stereo() { fail Error { detail: "PCM output requires 48000 Hz stereo 16-bit input" } }
+    decoded.pcm_le
+}
+
+@derive(std.Json)
+pub struct AudioInfo {
+    pub codec_name: str
+    pub sample_rate: u32
+    pub channels: u8
+    pub bits_per_sample: u8
+    pub samples_per_channel: u64
+}
+
+/// Header metadata only. A zero sample count means unknown.
+pub fn inspect_flac(data: [u8]) -> AudioInfo fails { Error } {
+    let info = try { flac.probe(data)? } catch {
+        e => fail Error { detail: "FLAC probe: $e" },
+    }
+    AudioInfo {
+        codec_name: "flac", sample_rate: info.format.sample_rate, channels: info.format.channels
+        bits_per_sample: info.format.bits_per_sample, samples_per_channel: info.samples_per_channel
+    }
+}

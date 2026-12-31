@@ -1,0 +1,54 @@
+namespace media.decode
+
+/// Matroska already delimits the packets. Reuse Blood's frame decoder and the
+/// sequence checks from convert.sh 68eb087 src/flac_stream.blood. Frame CRCs are
+/// verified by the decoder. Its streaming API does not check the STREAMINFO MD5.
+fn mkv_flac(file: mkvread.Mkv, track: u64, output: std.os.Fd)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let t = file.tracks[track]
+    let decoder = try { flac.Decoder.from_stream_header(t.private)? } catch {
+        e => fail Error { detail: "FLAC CodecPrivate: $e" },
+    }
+    let info = decoder.info()
+    let fmt = info.format
+    if fmt.bits_per_sample != 16 || fmt.channels > 2 {
+        fail Error { detail: "PCM extraction requires mono or stereo 16-bit FLAC" }
+    }
+    if t.channels != fmt.channels.to_u64() || t.rate != fmt.sample_rate.to_u64() ||
+        t.out_rate != t.rate || (t.bit_depth != 0 && t.bit_depth != 16) {
+        fail Error { detail: "Matroska audio layout disagrees with FLAC STREAMINFO" }
+    }
+    if t.delay_ns != 0 || t.preroll_ns != 0 {
+        fail Error { detail: "FLAC codec delay or seek preroll is unsupported" }
+    }
+    // from_stream_header validated the first metadata block as STREAMINFO.
+    let min_block = std.bytes.load_u16_be(t.private, 8).to_u64()
+    let pcm = Vec.with_capacity<u8>(decoder.max_frame_bytes())
+    let samples = 0u64
+    let strategy = 0u8
+    for i in 0..t.frames.len() {
+        let frame = t.frames[i]
+        if frame.discard_ns != 0 || frame.more_size != 0 {
+            fail Error { detail: "FLAC packet $i has padding or block additions" }
+        }
+        let packet = mkv_packet(file, track, i)?
+        let block = try { decoder.decode_frame_into(packet, mut pcm)? } catch {
+            e => fail Error { detail: "FLAC packet $i: $e" },
+        }
+        // The frame API allows random access. Linear extraction must also reject
+        // repeated or skipped packets and a short block before the last packet.
+        let ordered = match block.position {
+            .Frame(n) => n == i,
+            .Sample(n) => n == samples,
+        }
+        if i == 0 { strategy = packet[1] }
+        if !ordered || packet[1] != strategy || (block.samples_per_channel < min_block && i + 1 < t.frames.len()) {
+            fail Error { detail: "invalid FLAC frame sequence at packet $i" }
+        }
+        samples += block.samples_per_channel
+        std.sys.Fs.write_all(output, pcm)?
+    }
+    if info.samples_per_channel != 0 && samples != info.samples_per_channel {
+        fail Error { detail: "FLAC sample count mismatch: expected ${info.samples_per_channel}, got $samples" }
+    }
+}

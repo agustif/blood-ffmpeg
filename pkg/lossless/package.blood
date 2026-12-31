@@ -1,0 +1,14 @@
+Package {
+    name: "media.lossless"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "audio", source: .Blood, caps: [] }
+        Dep { name: "sound", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "3921a51d828e435ba210f714602b449baa9624d8", path: "sound" }, caps: [.Fs] }
+        Dep { name: "media.mux", caps: [.Fs] }
+        Dep { name: "media" }
+        Dep { name: "mkvwrite", caps: [] }
+        Dep { name: "ffv1", source: .Blood }
+        Dep { name: "flac", source: .Blood }
+    ]
+}

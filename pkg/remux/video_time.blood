@@ -1,0 +1,126 @@
+namespace media.remux
+
+/// Bloodmpeg app/mkv_tracks.blood uses the steady step except for a short tail.
+/// Zero denotes a variable rate requiring explicit block durations.
+fn video_default_ns(t: mp4read.TrackInfo) -> u64 fails { Error } {
+    if t.deltas.is_empty() || t.scale == 0 || t.scale > 0xffffffff {
+        fail Error { detail: "invalid video clock" }
+    }
+    let step = t.deltas[0]
+    if step == 0 || step > 0xffffffff { fail Error { detail: "invalid video frame duration" } }
+    if t.deltas[t.deltas.len() - 1] > step { return 0 }
+    for i in 0..t.deltas.len() - 1 {
+        if t.deltas[i] != step { return 0 }
+    }
+    (step * timeline.NS_PER_S + t.scale / 2) / t.scale
+}
+
+/// STTS describes decode steps. For variable-rate composition offsets, project
+/// adjacent presentation ticks back to packet slots as FFmpeg 9.1 does in mov.c.
+/// The last presented sample has no successor and keeps its original delta.
+priv fn presentation_steps(t: mp4read.TrackInfo, shown: [i64]) -> Vec<u64> fails { Error } {
+    let order: Vec<u64> = [i for i in 0..shown.len()]
+    order.sort_by_key { i => shown[i] }
+    let steps = t.deltas.clone()
+    for pos in 1..order.len() {
+        let i = order[pos - 1]
+        let step = (shown[order[pos]] - shown[i]).to_u64()
+        if step > 0xffffffff || step * 1000 < t.scale {
+            fail Error { detail: "invalid or sub-millisecond video presentation interval at sample $i" }
+        }
+        steps[i] = step
+    }
+    steps
+}
+
+/// Keep decode order. mkvwrite derives the interleaving order from presentation
+/// times while retaining each track's original sequence, including B pictures.
+fn video_frames(t: mp4read.TrackInfo, track: u64, mut frames: Vec<mkvwrite.FrameInfo>) -> f64 fails { Error } {
+    let n = t.spans.len()
+    if !t.pictures() || n == 0 || n > media.mux.MAX_PACKETS || t.scale > 0xffffffff || t.deltas.len() != n ||
+        (!t.shifts.is_empty() && t.shifts.len() != n) || (!t.keys.is_empty() && t.keys.len() != n) {
+        fail Error { detail: "inconsistent video sample tables" }
+    }
+    if !t.is_key(0) { fail Error { detail: "video must begin with a sync sample" } }
+    let clock = try { timeline.Timebase.new(t.scale, 1)? } catch {
+        timeline.Error.Timeline { detail } => fail Error { detail },
+    }
+    // The sample count and 32-bit MP4 fields bound shown()'s signed sums.
+    for delta in t.deltas {
+        if delta > 0xffffffff || delta * 1000 < t.scale {
+            fail Error { detail: "video sample duration outside the Matroska millisecond profile" }
+        }
+    }
+    for shift in t.shifts {
+        if shift < -2147483648 || shift > 0xffffffff { fail Error { detail: "invalid composition offset" } }
+    }
+    let shown = t.shown()
+    let base = frames.len()
+    errdefer frames.truncate(base)
+    let variable = video_default_ns(t)? == 0
+    let adjusted: Vec<u64> = if !t.shifts.is_empty() && (variable || t.deltas[n - 1] != t.deltas[0]) {
+        presentation_steps(t, shown)?
+    } else { [] }
+    let end: u64 = 0
+    for i in 0..n {
+        if shown[i] < 0 || shown[i].to_u64() < t.start {
+            fail Error { detail: "video edit hides sample $i before the start" }
+        }
+        let relative = shown[i].to_u64() - t.start
+        let delta = if adjusted.is_empty() { t.deltas[i] } else { adjusted[i] }
+        let after = relative + delta
+        // The movie edit and media clocks can disagree by one Matroska tick.
+        if t.length != 0 && (relative >= t.length || (after > t.length && after - t.length > t.scale / 1000)) {
+            fail Error { detail: "video edit trims sample $i at the end" }
+        }
+        let tick = relative.checked_add(t.wait) ?? std.u64.MAX
+        let ns = clock.frame_to_ns(tick)
+        // The writer packs a 36-bit timestamp into each interleaving key.
+        if ns >= 68719476736u64 * timeline.NS_PER_MS - timeline.NS_PER_MS / 2 {
+            fail Error { detail: "video sample $i exceeds the Matroska timestamp limit" }
+        }
+        if t.spans[i].size == 0 { fail Error { detail: "empty video sample $i" } }
+        let time_ms = (ns + timeline.NS_PER_MS / 2) / timeline.NS_PER_MS
+        let key = t.is_key(i)
+        let duration_ms: u64 = 0
+        let needs_ms: i64 = 0
+        if variable || delta != t.deltas[0] {
+            duration_ms = (delta * 1000 + t.scale / 2) / t.scale
+            if !key {
+                // FFmpeg matroskaenc.c references the previous packet in decode
+                // order, whose presentation timestamp can be after this one.
+                let previous = frames[base + i - 1].time_ms
+                needs_ms = time_ms.to_i64() - previous.to_i64()
+                if needs_ms == 0 || needs_ms < -30000 || needs_ms > 30000 {
+                    fail Error { detail: "unsupported variable-rate reference at sample $i" }
+                }
+            }
+        }
+        frames.push(mkvwrite.FrameInfo {
+            track, time_ms, len: t.spans[i].size, key, discard_ns: 0, duration_ms, needs_ms
+        })
+        end = std.num.max(end, after)
+    }
+    let last = end.checked_add(t.wait) ?? std.u64.MAX
+    let ns = try { clock.frame_to_ns_checked(last)? } catch {
+        timeline.Error.Timeline { detail } => fail Error { detail },
+    }
+    ns.to_f64() / timeline.NS_PER_MS.to_f64()
+}
+
+/// Supply the mean rate for Matroska readers that infer it from DefaultDuration.
+/// Variable frames carry their own explicit durations in BlockGroups.
+fn track_duration_ns(t: mp4read.TrackInfo) -> u64 fails { Error } {
+    let steady = video_default_ns(t)?
+    if steady != 0 { return steady }
+    if t.deltas.len() > media.mux.MAX_PACKETS { fail Error { detail: "too many video samples" } }
+    let ticks: u64 = 0
+    for step in t.deltas {
+        if step == 0 || step > 0xffffffff { fail Error { detail: "invalid video frame duration" } }
+        ticks += step
+    }
+    let mean = try { timeline.Timebase.new(t.scale * t.deltas.len(), ticks)? } catch {
+        timeline.Error.Timeline { detail } => fail Error { detail },
+    }
+    mean.frame_step_ns()
+}

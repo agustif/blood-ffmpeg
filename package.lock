@@ -1,0 +1,150 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "aac"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:cef98c99f235d71053ff572122712369c697124cac799dc38f4c80401ebbea94"
+      path: "aac"
+      deps: ["aacfilter", "aacvlc"]
+    }
+    LockedDep {
+      name: "aacfilter"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:72084259bc26e7125939ee06fd82ef1faed604bafc860a3cd2f747bc0b4c302c"
+      path: "aacfilter"
+    }
+    LockedDep {
+      name: "aacvlc"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:cf5e697d34cc1d6b726442cda8db47e93357ece740052cde9698c18785b8af4a"
+      path: "aacvlc"
+    }
+    LockedDep {
+      name: "audio"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:1ab8e3a438d4491e9dbdc2dcefb51cd262143647378396bf605e09bb9cb001a1"
+      path: "pkg/audio"
+    }
+    LockedDep {
+      name: "avc"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:c2e46fc7b52ca2d88336e4784cc9cc927e5396419ca8dbbbcff11ac1124de5b8"
+      path: "avc"
+      deps: ["avchead", "cabac", "cavlc", "deblock", "high8", "interpred", "intrapred"]
+      caps: [.Scheduler]
+    }
+    LockedDep {
+      name: "avchead"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:09ec180ba60719cc1090a5b581b01d5f16574d75b74182e5bd49f21d10a003ce"
+      path: "avchead"
+    }
+    LockedDep {
+      name: "cabac"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:9343de7878049aa35f562cb76e953caccf9f5e59115b27f9d336da8e6bd94be6"
+      path: "cabac"
+    }
+    LockedDep {
+      name: "cavlc"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:fcf228c7a5bdb8087b10142ae22e66ca3a0580eca11e9c6dcaf4a50b2e0ade67"
+      path: "cavlc"
+    }
+    LockedDep {
+      name: "deblock"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:123693241bfde8eb0400aeac8c4927402731664ab27195a97922f4163169aa25"
+      path: "deblock"
+    }
+    LockedDep {
+      name: "ffv1"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:3eac17d3b3f7ca6e1e5f90a53c1ed962c32ec0277675b0043718f45e99d2889f"
+      path: "pkg/ffv1"
+    }
+    LockedDep {
+      name: "flac"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:4c9b314e8453f770387106faad054e51d73149df0b3366d39b00ba5af657de97"
+      path: "pkg/flac"
+    }
+    LockedDep {
+      name: "high8"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:de2f0e8623008b84052c276c34b8713b1ea0252b21dee7a853816d789d4a1c1c"
+      path: "high8"
+    }
+    LockedDep {
+      name: "image"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:8aaa27cadfc5679d94e1f2318e46d7585da73fc8a3e0a0219c65487ca7d1b53b"
+      path: "pkg/image"
+    }
+    LockedDep {
+      name: "interpred"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:2ff0618ff1052e09937438ee68d000934ebd2a95da22a52a32994e99b72b0582"
+      path: "interpred"
+    }
+    LockedDep {
+      name: "intrapred"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "f1d9c8c057e4ca782f37001e9663264dd3584112"
+      hash: "blake3:eb40e41516f8943b3b01f424229db81b769fac54256170da25eff4fdf8d56458"
+      path: "intrapred"
+    }
+    LockedDep {
+      name: "sound"
+      url: "https://github.com/HarjjotSinghh/bloodmpeg.git"
+      version: "0.1.0"
+      commit: "3921a51d828e435ba210f714602b449baa9624d8"
+      hash: "blake3:bdf3f28a37ed8a8870431706a6d82cba8f0b65f1b8e8ffbb05bcb17bb4f59cb7"
+      path: "sound"
+      deps: ["flac"]
+      caps: [.Fs]
+    }
+    LockedDep {
+      name: "timeline"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:b8aaafc09c0d31fa5c3097fb68af00740ba07a4826040cafb55c02ddff999c06"
+      path: "pkg/timeline"
+    }
+  ]
+}

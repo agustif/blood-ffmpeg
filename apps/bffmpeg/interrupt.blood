@@ -1,0 +1,50 @@
+namespace bffmpeg
+
+// Signal ownership stays in the CLI. Fs is shareable, so its forwarding layer
+// must synchronize access to the single linear watcher.
+linear struct Stop { watch: std.sys.SignalWatcher, status: u8 }
+
+priv fn poll(state: view std.sync.Mutex<Stop>) needs { std.sys.Process } fails { std.sys.IoError } {
+    provide { std.sys.Signals.Live } {
+        state.with { s =>
+            if std.sys.Signals.try_recv(s.watch)? is .Some(sig) {
+                s.status = 128 + sig.number().to_u8()
+            }
+            if s.status != 0 { fail std.sys.io(.Other { code: std.os.EINTR }, "") }
+        }
+    }
+}
+
+/// Check at packet and cluster boundaries and immediately before the final
+/// exclusive link. Always forward close and unlink so cancellation can unwind.
+layer Interruptible(state: std.sync.Mutex<Stop>): std.sys.Fs needs { std.sys.Fs, std.sys.Process } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        poll(state)?
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        poll(state)?
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        poll(state)?
+        std.sys.Fs.link_os(from, to)?
+    }
+    ..
+}
+
+fn execute(args: Vec<str>, state: std.sync.Mutex<Stop>) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Interruptible(state) } {
+        try {
+            run(args)?
+            0u8
+        } catch {
+            media.lossless.Error { detail } | media.decode.Error { detail } | media.picture.Error { detail } | media.remux.Error { detail } => {
+                std.sys.Stdio.eprintln("bffmpeg: $detail")
+                2u8
+            },
+            _ => ?,
+        }
+    }
+}

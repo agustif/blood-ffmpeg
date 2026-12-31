@@ -1,0 +1,31 @@
+namespace media.remux
+
+/// Adapted from Bloodmpeg 3921a51 app/mkv_tracks.blood and app/subs_tracks.blood.
+/// A handler name identifies a component. Only trak/udta/name supplies the title.
+fn metadata(t: mp4read.TrackInfo, mut out: mkvwrite.TrackInfo) fails { Error } {
+    let name = metadata_text(t.title, "track title", 65535)?
+    out.language = track_language(t.language)
+    out.name = move name
+    out.main = t.enabled
+    out.forced = t.forced
+}
+
+// Bloodmpeg mp4write/src/trackcopy.blood and app/tsin_language.blood at 3921a51.
+// Decode the legacy QuickTime codes directly. Keep the standard Swedish and
+// Croatian spellings, and emit the writer's explicit fallback for unknown codes.
+priv const QUICKTIME_LANGUAGES: [str; 24] = [
+    "eng", "fra", "ger", "ita", "dut", "swe", "spa", "dan", "por", "nor", "heb", "jpn",
+    "ara", "fin", "gre", "ice", "mlt", "tur", "hrv", "chi", "urd", "hin", "tha", "kor",
+]
+
+fn track_language(code: u64) -> str {
+    if code < QUICKTIME_LANGUAGES.len() { return QUICKTIME_LANGUAGES[code].clone() }
+    if code < 0x400 || code > 0x7fff { return "und" }
+    let language = ""
+    for shift in [10u64, 5, 0] {
+        let letter = (code >> shift) & 31
+        if letter == 0 || letter > 26 { return "und" }
+        language.push_byte((letter + 96).to_u8())
+    }
+    language
+}

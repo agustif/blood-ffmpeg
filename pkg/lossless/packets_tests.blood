@@ -1,0 +1,29 @@
+namespace media.lossless
+
+test "a truncated packet spool preserves UnexpectedEof and emits only the header" {
+    provide { std.sys.MemFs } {
+        let spool = open_spool("/out")?
+        defer std.sys.Fs.close_quiet(move spool)
+        let output = std.sys.Fs.open("/out", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move output)
+        let index = Packets.new()
+        index.append(spool, 0, 0, b"aa")?
+        index.append(spool, 0, 1, b"bb")?
+        let tracks: Vec<mkvwrite.TrackInfo> = [mkvwrite.TrackInfo {
+            kind: 2, codec: "A_PCM/INT/LIT", private: [], channels: 1, bit_depth: 16, rate: 48000
+            width: 0, height: 0, default_ns: 0, delay_ns: 0, preroll_ns: 0
+        }]
+        let plan = mkvwrite.prepare(tracks, index.frames, 2.0)?
+        assert plan.clusters.len() == 1
+        std.sys.Fs.truncate(spool, index.bytes - 1)?
+        let rejected = try {
+            index.emit(spool, tracks, 2.0, output)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .UnexpectedEof,
+            _ => ?,
+        }
+        assert rejected
+        assert std.sys.Fs.read("/out")? == plan.head
+    }
+}

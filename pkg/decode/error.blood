@@ -1,0 +1,4 @@
+namespace media.decode
+
+@derive(Show)
+pub struct Error { pub detail: str }

@@ -1,0 +1,64 @@
+namespace media.decode
+
+fn decode_audio(file: mp4read.TrackFile, output: std.os.Fd) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let selected: Option<u64> = .None
+    for i in 0..file.tracks.len() {
+        if !file.tracks[i].sound { continue }
+        if selected.is_some() { fail Error { detail: "expected a single audio track" } }
+        if !file.tracks[i].enabled { fail Error { detail: "disabled audio track" } }
+        selected = .Some(i)
+    }
+    let .Some(track) = selected else { fail Error { detail: "no audio track" } }
+    let t = file.tracks[track]
+    let profile = try { media.remux.aac_profile(t)? } catch {
+        media.remux.Error { detail } => fail Error { detail },
+    }
+    let pcm = AacPcm.new(profile.rate, profile.channels, t.start, profile.end)?
+    for i in 0..t.spans.len() {
+        let packet = try { file.sample(track, i)? } catch {
+            mp4read.Error { at, reason } => fail Error { detail: "MP4 audio packet $i at byte $at: $reason" },
+            _ => ?,
+        }
+        pcm.write_block(i, packet, output)?
+    }
+}
+
+/// Keep one filter bank per channel and one output buffer for the whole track.
+/// Both containers express the playable range in samples per channel.
+struct AacPcm {
+    decoder: aac.Decoder
+    bytes: Vec<u8>
+    first: u64
+    end: u64
+}
+
+fn AacPcm.new(rate: u64, channels: u64, first: u64, end: u64) -> AacPcm fails { Error } {
+    if channels > 2 { fail Error { detail: "PCM extraction requires mono or stereo AAC-LC" } }
+    if first >= end { fail Error { detail: "AAC trim removes every sample" } }
+    let decoder = try { aac.Decoder.new(rate, channels)? } catch {
+        aac.Error { reason } => fail Error { detail: "AAC decoder: $reason" },
+    }
+    let bytes = Vec.with_capacity<u8>(decoder.samples() * channels * 2)
+    AacPcm { decoder: move decoder, bytes: move bytes, first, end }
+}
+
+/// Adapt convert.sh 68eb087 music_aac's sample trimming to both disk indexes.
+/// Decode even a completely trimmed priming packet to establish filter bank state.
+fn AacPcm.write_block(mut p: AacPcm, i: u64, packet: [u8], output: std.os.Fd)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let block = p.decoder.samples()
+    let channels = p.decoder.channels()
+    let samples = try { p.decoder.decode(packet)? } catch {
+        aac.Error { reason } => fail Error { detail: "AAC packet $i: $reason" },
+    }
+    if samples.len() != block * channels { fail Error { detail: "unexpected AAC frame size" } }
+    let start = i * block
+    let lo = std.num.max(p.first, start)
+    let hi = std.num.min(p.end, start + block)
+    if lo >= hi { return }
+    p.bytes.clear()
+    for j in (lo - start) * channels..(hi - start) * channels {
+        p.bytes.push_u16_le(samples[j].to_u16())
+    }
+    std.sys.Fs.write_all(output, p.bytes)?
+}

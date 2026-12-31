@@ -1,0 +1,95 @@
+namespace media.remux
+
+// Adapted from Bloodmpeg 3921a51 app/cli_maps.blood and app/mkv_tracks_job.blood.
+// Keep this profile to one indexed input with positive, required media maps.
+@derive(Copy)
+priv enum Kind { All, Video, Audio, Subtitle }
+@derive(Copy)
+priv struct MapAsk {
+    kind: Kind
+    number: Option<u64> = .None
+}
+
+priv fn map_ask(spec: str) -> Option<MapAsk> {
+    if spec == "0" { return .Some(MapAsk { kind: .All }) }
+    if spec == "0:a" { return .Some(MapAsk { kind: .Audio }) }
+    if spec == "0:v" { return .Some(MapAsk { kind: .Video }) }
+    if spec == "0:s" { return .Some(MapAsk { kind: .Subtitle }) }
+    if !spec.starts_with("0:") { return .None }
+    let at: u64 = 2
+    let kind: Kind = if spec.starts_with("0:a:") {
+        at = 4
+        .Audio
+    } else if spec.starts_with("0:v:") {
+        at = 4
+        .Video
+    } else if spec.starts_with("0:s:") {
+        at = 4
+        .Subtitle
+    } else { .All }
+    let number = try { std.bytes.parse_u64(spec, 10, mut at)? } catch {
+        std.Malformed { .. } | std.Overflow {} => return .None,
+    }
+    if at != spec.len() { return .None }
+    .Some(MapAsk { kind, number: .Some(number) })
+}
+
+fn subtitle_handler(t: mp4read.TrackInfo) -> bool {
+    std.bytes.eq(t.handler, b"sbtl") || std.bytes.eq(t.handler, b"text") || std.bytes.eq(t.handler, b"subt")
+}
+
+/// mp4read separates subtitle and timecode tracks, losing their original positions.
+/// With those tracks present only a typed selector has an unambiguous ordinal.
+priv fn append_map(file: mp4read.TrackFile, spec: str, mut out: Vec<u64>) fails { Error } {
+    let .Some(ask) = map_ask(spec) else { fail Error { detail: "invalid stream selector -map $spec" } }
+    if ask.kind is .All {
+        if !file.others.is_empty() {
+            fail Error { detail: "auxiliary tracks must be joined before selection" }
+        }
+        if ask.number.is_some() {
+            for t in file.tracks {
+                if !t.handler.is_empty() { fail Error { detail: "ambiguous absolute track index, use a typed -map" } }
+            }
+        }
+    }
+    let before = out.len()
+    let rank: u64 = 0
+    for i in 0..file.tracks.len() {
+        let t = file.tracks[i]
+        if (ask.kind is .Video && !t.pictures()) || (ask.kind is .Audio && !t.sound) ||
+            (ask.kind is .Subtitle && !subtitle_handler(t)) { continue }
+        let place = rank
+        rank += 1
+        if ask.number is .Some(n) { if n != place { continue } }
+        if !t.handler.is_empty() && (!subtitle_handler(t) || !std.bytes.eq(t.kind, b"tx3g")) {
+            fail Error { detail: "unsupported auxiliary track $i, select a supported stream explicitly" }
+        }
+        if t.spans.is_empty() { fail Error { detail: "cannot copy empty track $i" } }
+        if out.contains(i) { fail Error { detail: "duplicate source track $i in -map $spec" } }
+        // convert.sh 68eb087 vendor/mkvwrite/src/tracks.blood limits each file to 64 tracks.
+        if out.len() >= 64 { fail Error { detail: "Matroska copy supports at most 64 tracks" } }
+        out.push(i)
+    }
+    if out.len() == before { fail Error { detail: "-map $spec matches no track" } }
+}
+
+/// Return source ordinals in output order. Explicit maps keep non-default alternatives.
+/// Without maps, retain the original one-video, optional-audio refusal policy.
+fn select_tracks(file: mp4read.TrackFile, maps: [str]) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    if maps.is_empty() {
+        append_map(file, "0", mut out)?
+        let videos: u64 = 0
+        for t in file.tracks {
+            if !t.handler.is_empty() { fail Error { detail: "subtitle tracks require explicit -map" } }
+            if !t.enabled { fail Error { detail: "copy requires explicit -map for disabled tracks" } }
+            if t.pictures() { videos += 1 }
+        }
+        if videos != 1 || out.len() > 2 {
+            fail Error { detail: "copy requires one H.264 video track and at most one AAC-LC track without -map" }
+        }
+    } else {
+        for spec in maps { append_map(file, spec, mut out)? }
+    }
+    out
+}

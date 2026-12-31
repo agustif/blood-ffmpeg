@@ -1,0 +1,24 @@
+namespace media
+
+test "NTSC uses absolute presentation times without accumulating drift" {
+    let r = Rate.new(30000, 1001)?
+    assert r.pts_ms(0) == 0
+    assert r.pts_ms(1) == 33
+    assert r.pts_ms(2) == 67
+    assert r.pts_ms(30000) == 1001000
+    assert r.duration_ns() == 33366666
+}
+
+test "millisecond resolution admits a thousand fps and rounds half up" {
+    assert Rate.new(1000, 1)?.pts_ms(123) == 123
+    assert Rate.new(80, 1)?.pts_ms(1) == 13
+    assert Rate.new(1, 1)?.pts_ms(4294967295) == 4294967295000
+}
+
+test "refuse zero, excessive, or unrepresentable rates" {
+    assert (try Rate.new(0, 0)) is .Err
+    assert (try Rate.new(25, 0)) is .Err
+    assert (try Rate.new(1, 2)) is .Err
+    assert (try Rate.new(1001, 1)) is .Err
+    assert (try Rate.new(std.u64.MAX, std.u64.MAX)) is .Err
+}

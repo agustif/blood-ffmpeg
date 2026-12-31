@@ -1,0 +1,4 @@
+Package {
+    name: "mp4read"
+    caps: [.Fs]
+}

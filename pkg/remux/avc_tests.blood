@@ -1,0 +1,61 @@
+namespace media.remux
+
+/// libx264 baseline, 160x96, SAR 4:3, 24 fps. No frame payload is needed here.
+priv fn avc_track() -> mp4read.TrackInfo {
+    let setup: Vec<u8> = [
+        1, 0x42, 0xc0, 0x0a, 0xff, 0xe1, 0, 25, 0x67, 0x42, 0xc0, 0x0a, 0xda, 0x0a, 0x36, 0xc3,
+        0x9a, 0x81, 1, 0, 0xa0, 0, 0, 3, 0, 0x20, 0, 0, 6, 1, 0xe2, 0x44,
+        0xd4, 1, 0, 4, 0x68, 0xce, 0x0f, 0xc8
+    ]
+    let entry = std.bytes.Bytes.zeroed(86)
+    entry.put_u32_be(0, 150)
+    entry.put_u32_be(4, 0x61766331)
+    entry.put_u16_be(32, 160)
+    entry.put_u16_be(34, 96)
+    entry.push_u32_be(48)
+    entry.push_bytes(b"avcC")
+    entry.push_bytes(setup)
+    entry.push_u32_be(16)
+    entry.push_bytes(b"pasp")
+    entry.push_u32_be(4)
+    entry.push_u32_be(3)
+    mp4read.TrackInfo {
+        sound: false, scale: 12288, language: 0, name: [], entry: entry.into_vec()
+        kind: b"avc1".to_vec(), setup, setup_kind: b"avcC".to_vec()
+        rate: 0, channels: 0, pcm: .None, mask: 0, matrix: mp4read.identity_matrix()
+        shown_width: 160 << 16, shown_height: 96 << 16, enabled: true
+        spans: [mp4read.Span { at: 0, size: 20 }], deltas: [512], shifts: [], keys: []
+        wait: 0, start: 0, length: 512
+    }
+}
+
+test "AVC keeps avcC, dimensions and fractional pixel aspect" {
+    let t = avc_track()
+    let v = video(t)?
+    assert v.codec == "V_MPEG4/ISO/AVC" && v.private == t.setup
+    assert v.width == 160 && v.height == 96
+    assert v.shown_unit == 3 && v.shown_width == 20 && v.shown_height == 9
+    assert v.projection.is_empty() && v.look.is_empty()
+}
+
+test "AVC refuses inconsistent configuration and invalid box bounds" {
+    let t = avc_track()
+    t.entry[33] = 159
+    assert (try video(t)) is .Err
+    t.entry[33] = 160
+    t.entry[137] = 17
+    assert (try video(t)) is .Err
+    t.entry[137] = 16
+    t.entry[149] = 0
+    assert (try video(t)) is .Err
+    t.entry[149] = 3
+    t.setup.truncate(6)
+    assert (try video(t)) is .Err
+}
+
+test "AVC maps nclx colour and rejects a missing range flag" {
+    let payload: Vec<u8> = [0x6e, 0x63, 0x6c, 0x78, 0, 1, 0, 2, 0, 1, 128]
+    let colour = avc_colour(payload)?
+    assert std.bytes.eq(colour, [0x55, 0xb0, 0x8c, 0x55, 0xbb, 0x81, 1, 0x55, 0xb1, 0x81, 1, 0x55, 0xb9, 0x81, 2])
+    assert (try avc_colour(payload[..10])) is .Err
+}

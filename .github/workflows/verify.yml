@@ -1,0 +1,47 @@
+name: Verify
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: Blood 0.0.28 on macOS ARM64
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      BLOOD_CC: /usr/bin/clang
+      BLOOD_CPU: apple-m1
+      BLOOD_NO_VERDICT_CACHE: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install pinned compiler
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-macos-arm64.tar.gz
+          echo '67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  blood.tar.gz' | shasum -a 256 -c -
+          mkdir sdk
+          tar -xzf blood.tar.gz -C sdk
+          echo "BLOOD=$RUNNER_TEMP/sdk/blood" >> "$GITHUB_ENV"
+      - name: Check locked packages
+        run: |
+          "$BLOOD" --version
+          "$BLOOD" pkg fetch
+          git diff --exit-code -- package.lock
+      - name: Check sources, run native tests and exercise the archive
+        run: make check test package
+      - name: Save verified package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-arm64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7

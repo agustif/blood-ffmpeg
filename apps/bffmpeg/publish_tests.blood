@@ -1,0 +1,30 @@
+namespace bffmpeg
+
+test "exclusive publication leaves the prior file and no staging files" {
+    provide { std.sys.MemFs } {
+        publish("/out", .Buffered(b"first"))?
+        let failed = try { publish("/out", .Buffered(b"second"))?; false } catch {
+            std.sys.IoError { kind, .. } => kind is .Exists,
+            _ => ?,
+        }
+        assert failed
+        assert std.sys.Fs.read_text("/out")? == "first"
+        assert std.sys.Fs.list("/")?.len() == 1
+    }
+}
+
+test "failed stream copy removes the unpublished staging name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/bad.mp4", b"invalid")?
+        let rejected = try {
+            publish("/out.mkv", .StreamCopy { input: "/bad.mp4", maps: [] })?
+            false
+        } catch {
+            media.remux.Error { .. } => true,
+            _ => ?,
+        }
+        assert rejected
+        assert std.sys.Fs.list("/")?.len() == 1
+        assert std.sys.Fs.read_text("/bad.mp4")? == "invalid"
+    }
+}

@@ -1,0 +1,22 @@
+namespace media.lossless
+
+test "short FLAC block round trips and exposes its sample count" {
+    let pcm: Vec<u8> = [0, 128, 255, 127, 0, 0, 1, 0]
+    let stream = pcm_to_flac(pcm)?
+    let info = inspect_flac(stream)?
+    assert info.channels == 2 && info.sample_rate == 48000
+    assert info.bits_per_sample == 16 && info.samples_per_channel == 2
+    assert flac_to_pcm(stream, pcm.len())? == pcm
+    assert (try flac_to_pcm(stream, pcm.len() - 1)) is .Err
+}
+
+test "standalone FLAC refuses an incomplete stereo pair" {
+    assert (try pcm_to_flac(b"abc")) is .Err
+}
+
+test "reject damaged FLAC and prevent silent changes to raw layout" {
+    assert (try inspect_flac(b"fLaC")) is .Err
+    let mono = flac.encode(flac.Format { sample_rate: 44100, channels: 1, bits_per_sample: 16 }, b"00")?
+    assert inspect_flac(mono)?.channels == 1
+    assert (try flac_to_pcm(mono, 128)) is .Err
+}

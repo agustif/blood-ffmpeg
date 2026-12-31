@@ -1,0 +1,18 @@
+Package {
+    name: "media.decode"
+    version: "0.1.0"
+    caps: [.Fs, .Scheduler]
+    test_deps: [Dep { name: "mkvwrite" }]
+    deps: [
+        Dep { name: "media.mux", caps: [.Fs] }
+        Dep { name: "mkvread", caps: [.Fs] }
+        Dep { name: "media.probe", caps: [.Fs] }
+        Dep { name: "ffv1", source: .Blood }
+        Dep { name: "flac", source: .Blood }
+        Dep { name: "media.remux", caps: [.Fs] }
+        Dep { name: "mp4read", caps: [.Fs] }
+        Dep { name: "avchead", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "avchead" }, caps: [] }
+        Dep { name: "avc", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "avc" }, caps: [.Scheduler] }
+        Dep { name: "aac", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "aac" }, caps: [] }
+    ]
+}

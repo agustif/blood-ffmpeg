@@ -1,0 +1,44 @@
+namespace media.remux
+
+@derive(Show)
+pub struct Error { pub detail: str }
+
+/// Copy the selected AVC and AAC tracks into an empty, caller-owned staging file.
+/// The caller closes the descriptor and publishes only on success.
+pub fn copy(input: str, output: std.os.Fd, maps: [str] = []) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let file = try { mp4read.open_tracks(input)? } catch {
+        mp4read.Error { at, reason } => fail Error { detail: "MP4 byte $at: $reason" },
+        _ => ?,
+    }
+    load_chapters(mut file)?
+    file.join()
+    let sources = select_tracks(file, maps)?
+    let count: u64 = 0
+    for source in sources {
+        let n = file.tracks[source].spans.len()
+        if !media.mux.fits(count, n) { fail Error { detail: "Matroska packet limit exceeded" } }
+        count += n
+    }
+    let tracks = Vec.with_capacity<mkvwrite.TrackInfo>(sources.len())
+    let frames = Vec.with_capacity<mkvwrite.FrameInfo>(count)
+    let cues: Vec<Vec<u64>> = []
+    let end_ms: f64 = 0.0
+    // FrameInfo.track is an output slot. Only 'sources' indexes the input file.
+    for i in 0..sources.len() {
+        let t = file.tracks[sources[i]]
+        let (info, end, samples) = if !t.handler.is_empty() {
+            subtitle(file, sources[i], i, mut frames)?
+        } else if t.sound {
+            let (sound, duration) = audio(t, i, mut frames)?
+            (move sound, duration, Vec.new<u64>())
+        } else {
+            let video_track = video(t)?
+            (move video_track, video_frames(t, i, mut frames)?, Vec.new<u64>())
+        }
+        cues.push(move samples)
+        metadata(t, mut info)?
+        tracks.push(move info)
+        end_ms = std.num.max(end_ms, end)
+    }
+    write(file, sources, cues, tracks, frames, end_ms, output)?
+}

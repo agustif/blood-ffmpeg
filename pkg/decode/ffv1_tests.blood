@@ -1,0 +1,48 @@
+namespace media.decode
+
+priv fn bitmap_ffv1(record: [u8]) -> Vec<u8> {
+    let bitmap = std.bytes.Bytes.zeroed(40)
+    bitmap.put_u32_le(0, 40)
+    bitmap.put_u32_le(4, 16)
+    bitmap.put_u32_le(8, 16)
+    bitmap.put_u32_le(16, 0x31564646)
+    bitmap.push_bytes(record)
+    bitmap.into_vec()
+}
+
+test "FFV1 accepts native, fixed size and padded VFW configuration records" {
+    let size = ffv1.Size { width: 16, height: 16 }
+    let record = ffv1.configuration()
+    let bitmap = bitmap_ffv1(record)
+    assert ffv1_decoder("V_FFV1", size, record)?.frame_bytes() == 384
+    assert ffv1_decoder("V_MS/VFW/FOURCC", size, bitmap)?.frame_bytes() == 384
+    bitmap[0] = bitmap.len().to_u8()
+    bitmap.push(0)
+    assert ffv1_decoder("V_MS/VFW/FOURCC", size, bitmap)?.frame_bytes() == 384
+}
+
+test "FFV1 rejects bad bitmap fields, truncated records and damaged CRC" {
+    let size = ffv1.Size { width: 16, height: 16 }
+    let codec = "V_MS/VFW/FOURCC"
+    let record = ffv1.configuration()
+    let bitmap = bitmap_ffv1(record)
+    assert (try ffv1_decoder(codec, size, bitmap[..39])) is .Err
+    assert (try ffv1_decoder(codec, size, bitmap[..40])) is .Err
+    bitmap[0] = 255
+    assert (try ffv1_decoder(codec, size, bitmap)) is .Err
+    bitmap[0] = 40
+    bitmap[4] = 32
+    assert (try ffv1_decoder(codec, size, bitmap)) is .Err
+    bitmap[4] = 16
+    bitmap[16] = 0
+    assert (try ffv1_decoder(codec, size, bitmap)) is .Err
+    let last = record.len() - 1
+    record[last] = record[last] ^ 1
+    assert (try ffv1_decoder("V_FFV1", size, record)) is .Err
+}
+
+test "FFV1 rejects a valid configuration with the wrong output layout" {
+    let size = ffv1.Size { width: 16, height: 16 }
+    let encoder = ffv1.Encoder.new(size, ffv1.EncoderOptions { format: .Yuv444p })?
+    assert (try ffv1_decoder("V_FFV1", size, encoder.configuration())) is .Err
+}

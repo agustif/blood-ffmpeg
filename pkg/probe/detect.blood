@@ -1,0 +1,34 @@
+namespace media.probe
+
+@derive(Copy, Eq, Show)
+pub enum Reader { Flac, Matroska, IsoBmff, Wave, Picture }
+
+/// Select a reader from its signature. The reader validates the complete header.
+pub fn detect(path: str) -> Reader needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) { fail std.sys.io(.Invalid, path) }
+    // Match the standard library's MIME sniffing window, even on large inputs.
+    let prefix = std.sys.Fs.read_exact_at(fd, 0, std.num.min(st.len, 512))?
+    select_reader(prefix)?
+}
+
+fn select_reader(prefix: [u8]) -> Reader fails { Error } {
+    if prefix.len() < 4 { fail Error { detail: "truncated input signature" } }
+    let mime = std.mime.sniff(prefix)
+    if mime == "audio/flac" { return .Flac }
+    if mime == "audio/wav" { return .Wave }
+    if mime == "image/png" || mime == "image/jpeg" { return .Picture }
+    if mime == "video/mp4" { return .IsoBmff }
+    // Bloodmpeg app/ffprobe_open.blood and Bobine demux/detect.blood use
+    // this marker for both DocTypes. mkvread itself distinguishes WebM.
+    if std.bytes.starts_with(prefix, b"\x1a\x45\xdf\xa3") { return .Matroska }
+    // QuickTime can omit ftyp entirely. Mirror mp4read.track_first at 3921a51.
+    if prefix.len() >= 8 && mime != "image/avif" {
+        for tag in ["ftyp", "moov", "mdat", "wide", "free", "skip", "pnot"] {
+            if std.bytes.eq(prefix[4..8], tag) { return .IsoBmff }
+        }
+    }
+    fail Error { detail: "unsupported input signature ($mime)" }
+}

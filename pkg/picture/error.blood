@@ -1,0 +1,4 @@
+namespace media.picture
+
+@derive(Show)
+pub struct Error { pub detail: str }

@@ -1,0 +1,41 @@
+namespace media.pipeline
+
+/// Both sources yield one YUV420P frame per presentation index. Output timing is
+/// explicit and advances once per frame. Audio is excluded from this profile.
+pub enum Input { Sequence(str), Video(str) }
+
+pub struct Job {
+    pub source: Input
+    pub width: u64
+    pub height: u64
+    pub rate: media.Rate
+}
+
+pub fn render(job: Job, target: str, output: std.os.Fd)
+    needs { std.sys.Fs } fails { media.lossless.Error, media.picture.Error, media.decode.Error, std.sys.IoError } {
+    match job.source {
+        .Sequence(pattern) => {
+            let sequence = media.picture.sequence(pattern, job.width, job.height)?
+            media.lossless.render(sequence.width, sequence.height, sequence.count, job.rate, target, output,
+                { i => sequence.frame(i)? })?
+        },
+        .Video(path) => {
+            // AVC pictures may arrive out of order. Use the existing anonymous
+            // spool for the same positional writes as direct raw extraction.
+            let decoded = media.lossless.open_spool(target)?
+            defer std.sys.Fs.close_quiet(move decoded)
+            let src = media.decode.video(path, decoded)?
+            let stride = src.width * src.height * 3 / 2
+            media.lossless.render(job.width, job.height, src.count, job.rate, target, output, { i =>
+                let pixels = std.sys.Fs.read_exact_at(decoded, i * stride, stride)?
+                if src.width == job.width && src.height == job.height {
+                    move pixels
+                } else {
+                    let rgba = media.picture.from_yuv420(pixels, src.width, src.height)?
+                    let scaled = media.picture.resize(move rgba, job.width, job.height)?
+                    media.picture.to_yuv420(scaled)?
+                }
+            })?
+        },
+    }
+}

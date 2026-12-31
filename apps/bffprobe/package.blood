@@ -1,0 +1,7 @@
+Package {
+    name: "bffprobe"
+    version: "0.1.0"
+    entry: "bffprobe.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "media" }, Dep { name: "media.picture", caps: [.Fs] }, Dep { name: "media.lossless", caps: [.Fs] }, Dep { name: "media.probe", caps: [.Fs] }]
+}

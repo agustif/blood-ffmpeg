@@ -1,0 +1,29 @@
+namespace media.picture
+
+/// Limited-range BT.601 to opaque RGBA8 using the nearest chroma sample per 2x2 block.
+/// Bloodmpeg 3921a51 app/filter_rgb.blood Q16 transform with convert.sh 68eb087
+/// src/video_frames.blood packed output. Clamp only after reconstructing the RGB channels.
+pub fn from_yuv420(data: [u8], width: u64, height: u64) -> image.Image fails { Error } {
+    let n = pixel_count(width, height)?
+    if data.len() != n * 3 / 2 { fail Error { detail: "expected one packed YUV420P frame" } }
+    let pixels = Vec.zeroed_u8(n * 4)
+    for by in 0u64..height / 2 {
+        for bx in 0u64..width / 2 {
+            let uv = n + by * (width / 2) + bx
+            let u = data[uv].to_i32() - 128
+            let v = data[uv + n / 4].to_i32() - 128
+            let red = 104597 * v + 32768
+            let green = 32768 - 25675 * u - 53279 * v
+            let blue = 132201 * u + 32768
+            for k in 0u64..4 {
+                let at = (by * 2 + k / 2) * width + bx * 2 + k % 2
+                let y = (data[at].to_i32() - 16) * 76309
+                pixels[at * 4] = std.num.clamp((y + red) >> 16, 0, 255).to_u8()
+                pixels[at * 4 + 1] = std.num.clamp((y + green) >> 16, 0, 255).to_u8()
+                pixels[at * 4 + 2] = std.num.clamp((y + blue) >> 16, 0, 255).to_u8()
+                pixels[at * 4 + 3] = 255
+            }
+        }
+    }
+    image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }
+}

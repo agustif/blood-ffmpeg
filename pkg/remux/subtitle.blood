@@ -1,0 +1,96 @@
+namespace media.remux
+
+/// MP4 timed text begins with a big-endian byte count. The caller handles
+/// trailers and encoding. Also used for QuickTime chapter title samples.
+fn timed_text(data: [u8]) -> [u8] fails { Error } {
+    if data.len() < 2 { fail Error { detail: "missing timed text length" } }
+    let size = std.bytes.load_u16_be(data, 0).to_u64()
+    if size > data.len() - 2 { fail Error { detail: "truncated timed text sample" } }
+    data[2..2 + size]
+}
+
+/// Bloodmpeg 3921a51 app/subs_tx3g.blood, restricted to plain UTF-8.
+/// Reject style runs and other modifiers instead of dropping them silently.
+priv fn subtitle_bytes(data: [u8]) -> [u8] fails { Error } {
+    let text = timed_text(data)?
+    if data.len() != 2 + text.len() { fail Error { detail: "unsupported subtitle style or modifier box" } }
+    if !std.bytes.is_valid_utf8(text) || std.bytes.find_byte(text, 0, text.len(), 0) != text.len() {
+        fail Error { detail: "expected UTF-8 subtitle text without NUL" }
+    }
+    text
+}
+
+fn subtitle_packet(data: [u8]) -> Vec<u8> fails { Error } {
+    std.slice.to_vec(subtitle_bytes(data)?)
+}
+
+priv fn subtitle_ms(clock: timeline.Timebase, wait: u64, ticks: u64) -> u64 fails { Error } {
+    let ns = clock.frame_to_ns(wait.checked_add(ticks) ?? std.u64.MAX)
+    // mkvwrite packs the interleaving key into a 36-bit millisecond timestamp.
+    if ns >= 68719476736u64 * timeline.NS_PER_MS - timeline.NS_PER_MS / 2 {
+        fail Error { detail: "subtitle timestamp exceeds the Matroska limit" }
+    }
+    (ns + timeline.NS_PER_MS / 2) / timeline.NS_PER_MS
+}
+
+/// Adapt Bloodmpeg 3921a51 app/subs_tracks.blood:subs_read_mp4. Keep source
+/// sample ordinals only for visible cues. The cluster reader rereads their bytes.
+fn subtitle(file: mp4read.TrackFile, source: u64, track: u64, mut frames: Vec<mkvwrite.FrameInfo>)
+    -> (mkvwrite.TrackInfo, f64, Vec<u64>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if source >= file.tracks.len() { fail Error { detail: "missing subtitle track" } }
+    let t = file.tracks[source]
+    if !subtitle_handler(t) || !std.bytes.eq(t.kind, b"tx3g") {
+        fail Error { detail: "expected tx3g subtitle track" }
+    }
+    if t.entry.len() < 46 || std.bytes.load_u32_be(t.entry, 0).to_u64() != t.entry.len() ||
+        !std.bytes.eq(t.entry[4..8], b"tx3g") || t.entry[40] != 0 {
+        fail Error { detail: "invalid or styled tx3g sample description" }
+    }
+    if t.scale == 0 || t.scale > 0xffffffff || t.spans.len() != t.deltas.len() ||
+        t.spans.len() > media.mux.MAX_PACKETS || !t.shifts.is_empty() {
+        fail Error { detail: "unsupported subtitle timing tables" }
+    }
+    let clock = try { timeline.Timebase.new(t.scale, 1)? } catch {
+        timeline.Error.Timeline { detail } => fail Error { detail },
+    }
+    let base = frames.len()
+    errdefer frames.truncate(base)
+    let samples: Vec<u64> = []
+    let at: u64 = 0
+    let end_ms: u64 = 0
+    for i in 0..t.spans.len() {
+        if t.deltas[i] > 0xffffffff || t.spans[i].size > 65537 {
+            fail Error { detail: "unsupported subtitle sample $i" }
+        }
+        let from = at
+        at += t.deltas[i]
+        let data = try { file.sample(source, i)? } catch {
+            mp4read.Error { at: byte, reason } => fail Error { detail: "MP4 subtitle byte $byte: $reason" },
+            _ => ?,
+        }
+        let text = subtitle_bytes(data)?
+        // FFmpeg uses empty gap samples and often a final zero-duration terminator.
+        if text.is_empty() { continue }
+        if t.deltas[i] == 0 { fail Error { detail: "nonempty subtitle has zero duration" } }
+        if at <= t.start { continue }
+        let begin = std.num.max(from, t.start) - t.start
+        let end = at - t.start
+        if t.length != 0 {
+            if begin >= t.length { continue }
+            end = std.num.min(end, t.length)
+        }
+        let time_ms = subtitle_ms(clock, t.wait, begin)?
+        end_ms = subtitle_ms(clock, t.wait, end)?
+        if end_ms <= time_ms { fail Error { detail: "subtitle cue falls below millisecond resolution" } }
+        frames.push(mkvwrite.FrameInfo {
+            track, time_ms, duration_ms: end_ms - time_ms, len: text.len(), key: true, discard_ns: 0
+        })
+        samples.push(i)
+    }
+    if samples.is_empty() { fail Error { detail: "subtitle track has no visible cues" } }
+    let info = mkvwrite.TrackInfo {
+        kind: 17, codec: "S_TEXT/UTF8", private: [], width: 0, height: 0
+        rate: 0, channels: 0, bit_depth: 0, default_ns: 0, delay_ns: 0, preroll_ns: 0
+    }
+    (move info, end_ms.to_f64(), move samples)
+}

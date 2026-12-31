@@ -1,0 +1,6 @@
+Package {
+    name: "media.picture"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [Dep { name: "image", source: .Blood, caps: [] }]
+}

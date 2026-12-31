@@ -1,0 +1,66 @@
+namespace media.decode
+
+/// A full block and a one-sample tail, with a final nonzero stereo pair.
+priv fn flac_fixture(damage: bool) -> mkvread.Mkv needs { std.sys.Fs }
+    fails { flac.Error, mkvwrite.TrackError, mkvread.Error, std.sys.IoError } {
+    let encoder = flac.Encoder.new(flac.Format { sample_rate: 48000, channels: 2, bits_per_sample: 16 })?
+    let first = encoder.encode_frame(std.bytes.Bytes.zeroed(4096 * 4))?
+    let last = encoder.encode_frame([1, 2, 3, 4])?
+    if damage { first[first.len() - 1] ^= 1 }
+    let header = Vec.new<u8>()
+    header.push_bytes(encoder.stream_header())
+    let tracks: Vec<mkvwrite.TrackInfo> = [mkvwrite.TrackInfo {
+        kind: 2, codec: "A_FLAC", private: move header, width: 0, height: 0
+        rate: 48000, channels: 2, bit_depth: 16, default_ns: 0, delay_ns: 0, preroll_ns: 0
+    }]
+    let frames: Vec<mkvwrite.FrameInfo> = [
+        mkvwrite.FrameInfo { track: 0, time_ms: 0, len: first.len(), key: true, discard_ns: 0, duration_ms: 0 },
+        mkvwrite.FrameInfo { track: 0, time_ms: 85, len: last.len(), key: true, discard_ns: 0, duration_ms: 0 },
+    ]
+    let packets: Vec<Vec<u8>> = [move first, move last]
+    std.sys.Fs.write("/source.mkv", mkvwrite.mux_tracks(tracks, frames, packets, 4097.0 / 48.0)?)?
+    mkvread.open_mkv("/source.mkv")?
+}
+
+test "Matroska FLAC yields the complete PCM and matches the encoder STREAMINFO digest" {
+    provide { std.sys.MemFs } {
+        let file = flac_fixture(false)?
+        let dst = std.sys.Fs.open("/audio.pcm", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move dst)
+        mkv_flac(file, 0, dst)?
+        let pcm = std.sys.Fs.read("/audio.pcm")?
+        assert pcm.len() == 4097 * 4
+        assert std.bytes.eq(pcm[4096 * 4..], [1, 2, 3, 4])
+        assert std.bytes.eq(std.crypto.md5(pcm), file.tracks[0].private[26..42])
+    }
+}
+
+test "Matroska FLAC refuses a damaged frame before writing PCM" {
+    provide { std.sys.MemFs } {
+        let file = flac_fixture(true)?
+        let dst = std.sys.Fs.open("/audio.pcm", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move dst)
+        assert try { mkv_flac(file, 0, dst)?; false } catch { Error { .. } => true, _ => ? }
+        assert std.sys.Fs.size(dst)? == 0
+    }
+}
+
+test "Matroska FLAC refuses inconsistent layout, padded blocks, missing and repeated frames" {
+    provide { std.sys.MemFs } {
+        let file = flac_fixture(false)?
+        let dst = std.sys.Fs.open("/audio.pcm", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move dst)
+        file.tracks[0].channels = 1
+        assert try { mkv_flac(file, 0, dst)?; false } catch { Error { .. } => true, _ => ? }
+        file.tracks[0].channels = 2
+        file.tracks[0].frames[0].discard_ns = 100
+        assert try { mkv_flac(file, 0, dst)?; false } catch { Error { .. } => true, _ => ? }
+        assert std.sys.Fs.size(dst)? == 0
+        file.tracks[0].frames[0].discard_ns = 0
+        let first = file.tracks[0].frames[0]
+        file.tracks[0].frames[1] = first
+        assert try { mkv_flac(file, 0, dst)?; false } catch { Error { .. } => true, _ => ? }
+        file.tracks[0].frames.truncate(1)
+        assert try { mkv_flac(file, 0, dst)?; false } catch { Error { .. } => true, _ => ? }
+    }
+}

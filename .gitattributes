@@ -1,0 +1,4 @@
+* text=auto eol=lf
+
+# Unified diffs use one space to represent empty context lines.
+vendor/*/*.diff whitespace=-blank-at-eol

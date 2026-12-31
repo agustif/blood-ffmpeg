@@ -1,0 +1,178 @@
+namespace media.mux
+
+priv fn audio_track() -> mkvwrite.TrackInfo {
+    mkvwrite.TrackInfo {
+        kind: 2, codec: "A_PCM/INT/LIT", private: [], channels: 1, bit_depth: 16, rate: 48000
+        width: 0, height: 0, default_ns: 0, delay_ns: 0, preroll_ns: 0
+    }
+}
+
+priv fn audio_frame(len: u64) -> mkvwrite.FrameInfo {
+    mkvwrite.FrameInfo { track: 0, time_ms: 0, len, key: true, discard_ns: 0, duration_ms: 0 }
+}
+
+test "the callback can read from a borrowed spool descriptor" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/spool", [7, 8, 9])?
+        let input = std.sys.Fs.open("/spool", .Read)?
+        defer std.sys.Fs.close_quiet(move input)
+        let output = std.sys.Fs.open("/out", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move output)
+        let tracks: Vec<mkvwrite.TrackInfo> = [audio_track()]
+        let frames: Vec<mkvwrite.FrameInfo> = [audio_frame(2)]
+        write(tracks, frames, 1.0, output, { i =>
+            try { Result.Ok(std.sys.Fs.read_exact_at(input, 1, frames[i].len)?) } catch {
+                e => .Err(ReadError.Io(e)),
+            }
+        })?
+        let packets: Vec<Vec<u8>> = [[8, 9]]
+        assert std.sys.Fs.read("/out")? == mkvwrite.mux_tracks(tracks, frames, packets, 1.0)?
+    }
+}
+
+test "oversized packets are refused before reading or writing" {
+    provide { std.sys.MemFs } {
+        let output = std.sys.Fs.open("/out", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move output)
+        let message = try {
+            write([audio_track()], [audio_frame(MAX_PACKET_BYTES + 1)], 1.0, output, { _ =>
+                .Err(ReadError.Invalid("unexpected read"))
+            })?
+            "unexpected success"
+        } catch {
+            Error { detail } => detail,
+            _ => ?,
+        }
+        assert message == "packet 0 exceeds 64 MiB"
+        assert std.sys.Fs.size(output)? == 0
+    }
+}
+
+test "callback failures and short reads stop before serializing malformed blocks" {
+    provide { std.sys.MemFs } {
+        for short in [false, true] {
+            let output = std.sys.Fs.open("/out", .Truncate)?
+            defer std.sys.Fs.close_quiet(move output)
+            let message = try {
+                write([audio_track()], [audio_frame(2)], 1.0, output, { _ =>
+                    if short { Result.Ok([7u8]) } else { .Err(ReadError.Invalid("input changed")) }
+                })?
+                "unexpected success"
+            } catch {
+                Error { detail } => detail,
+                _ => ?,
+            }
+            assert message == (if short { "packet 0 changed length" } else { "input changed" })
+        }
+    }
+}
+
+test "the callback preserves read errors separately from invalid media" {
+    provide { std.sys.MemFs } {
+        let output = std.sys.Fs.open("/out", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move output)
+        let failed = try {
+            write([audio_track()], [audio_frame(2)], 1.0, output, { _ =>
+                .Err(ReadError.Io(std.sys.io(.UnexpectedEof, "/source")))
+            })?
+            false
+        } catch {
+            std.sys.IoError { kind, path } => (kind is .UnexpectedEof) && path == "/source",
+            _ => ?,
+        }
+        assert failed
+    }
+}
+
+test "combined packet budget checks both counts without overflow or allocation" {
+    assert fits(0, 1999999)
+    assert fits(1999999, 0)
+    assert fits(1900000, 99999)
+    assert !fits(1900000, 100000)
+    assert !fits(2000000, 0)
+    assert !fits(0, 2000000)
+    assert !fits(std.u64.MAX, 1)
+    assert !fits(1, std.u64.MAX)
+}
+
+test "exact 64 MiB sample reaches the callback with no large buffer" {
+    provide { std.sys.MemFs } {
+        let output = std.sys.Fs.open("/out", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move output)
+        let tracks: Vec<mkvwrite.TrackInfo> = [audio_track()]
+        let frames: Vec<mkvwrite.FrameInfo> = [audio_frame(67108864)]
+        let plan = mkvwrite.prepare(tracks, frames, 1.0)?
+        assert plan.clusters.len() == 1
+        assert plan.clusters[0].size > 67108864
+        let message = try {
+            write(tracks, frames, 1.0, output, { _ =>
+                .Err(ReadError.Invalid("reached reader"))
+            })?
+            "unexpected success"
+        } catch {
+            Error { detail } => detail,
+            _ => ?,
+        }
+        assert message == "reached reader"
+        assert std.sys.Fs.read("/out")? == plan.head
+    }
+}
+
+test "the planner splits one byte above five MiB and preflight bounds the last cluster" {
+    let tracks: Vec<mkvwrite.TrackInfo> = [audio_track()]
+    // Timestamp and two SimpleBlock headers take 18 bytes. The second sample takes one.
+    let frames: Vec<mkvwrite.FrameInfo> = [audio_frame(5242880 - 19), audio_frame(1)]
+    let exact = mkvwrite.prepare(tracks, frames, 1.0)?
+    assert exact.clusters.len() == 1 && exact.clusters[0].size == 5242880
+    frames[0].len += 1
+    let split = mkvwrite.prepare(tracks, frames, 1.0)?
+    assert split.clusters.len() == 2
+    // Exercise the defensive envelope using descriptors, without allocating payloads.
+    split.clusters[1].size = 67108864 + 1024
+    check_clusters(split.clusters)?
+    split.clusters[1].size += 1
+    assert (try check_clusters(split.clusters)) is .Err
+}
+
+test "an overlong callback result stops before cluster serialization" {
+    provide { std.sys.MemFs } {
+        let output = std.sys.Fs.open("/out", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move output)
+        let tracks: Vec<mkvwrite.TrackInfo> = [audio_track()]
+        let frames: Vec<mkvwrite.FrameInfo> = [audio_frame(2)]
+        let rejected = try {
+            write(tracks, frames, 1.0, output, { _ => .Ok([1u8, 2, 3]) })?
+            false
+        } catch {
+            Error { detail } => detail == "packet 0 changed length",
+            _ => ?,
+        }
+        assert rejected
+        assert std.sys.Fs.read("/out")? == mkvwrite.prepare(tracks, frames, 1.0)?.head
+    }
+}
+
+test "a trailing staging byte causes the final size check to fail" {
+    provide { std.sys.MemFs } {
+        let output = std.sys.Fs.open("/out", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move output)
+        let tracks: Vec<mkvwrite.TrackInfo> = [audio_track()]
+        let frames: Vec<mkvwrite.FrameInfo> = [audio_frame(2)]
+        let plan = mkvwrite.prepare(tracks, frames, 1.0)?
+        let rejected = try {
+            write(tracks, frames, 1.0, output, { _ =>
+                // pwrite leaves the emitter's current file position unchanged.
+                try {
+                    let _ = std.sys.Fs.write_at(output, plan.size, b"!")?
+                    Result.Ok([1u8, 2])
+                } catch { e => .Err(ReadError.Io(e)) }
+            })?
+            false
+        } catch {
+            Error { detail } => detail == "Matroska output size differs from plan",
+            _ => ?,
+        }
+        assert rejected
+        assert std.sys.Fs.size(output)? == plan.size + 1
+    }
+}

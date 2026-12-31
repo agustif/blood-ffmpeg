@@ -1,0 +1,56 @@
+namespace media.decode
+
+/// Adopt Bloodmpeg 3921a51 mkvread/src/mkvread.blood's private read_track
+/// envelope checks for the general disk index, which also handles FLAC tracks.
+fn ffv1_decoder(codec: str, size: ffv1.Size, data: [u8]) -> ffv1.Decoder fails { Error } {
+    let start: u64 = 0
+    let end = data.len()
+    if codec == "V_MS/VFW/FOURCC" {
+        if data.len() < 40 || !std.bytes.eq(data[16..20], b"FFV1") {
+            fail Error { detail: "expected FFV1 BITMAPINFOHEADER" }
+        }
+        if std.bytes.load_u32_le(data, 4).to_u64() != size.width ||
+            std.bytes.load_u32_le(data, 8).to_u64() != size.height {
+            fail Error { detail: "FFV1 bitmap and track dimensions disagree" }
+        }
+        // Some muxers include the record in biSize, excluding its final alignment byte.
+        let declared = std.bytes.load_u32_le(data, 0).to_u64()
+        if declared < 40 || declared > end { fail Error { detail: "invalid FFV1 bitmap size" } }
+        if declared > 40 { end = declared }
+        start = 40
+    } else if codec != "V_FFV1" {
+        fail Error { detail: "expected Matroska FFV1 video" }
+    }
+    let decoder = try { ffv1.Decoder.new(size, data[start..end])? } catch {
+        e => fail Error { detail: "FFV1 configuration: $e" },
+    }
+    if !(decoder.format() is .Yuv420p) {
+        fail Error { detail: "raw output requires 8-bit YUV420P FFV1" }
+    }
+    decoder
+}
+
+/// Retain the decoder across inter frames. The packet headers determine when
+/// the entropy state resets. Abort the extraction on the first invalid packet.
+fn mkv_ffv1(file: mkvread.Mkv, track: u64, output: std.os.Fd)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let t = file.tracks[track]
+    let size = ffv1.Size { width: t.width, height: t.height }
+    let decoder = ffv1_decoder(t.codec, size, t.private)?
+    let stride = decoder.frame_bytes()
+    let pixels = Vec.filled<u8>(stride, 0)
+    for i in 0..t.frames.len() {
+        let frame = t.frames[i]
+        if frame.discard_ns != 0 || (i > 0 && frame.time_ns <= t.frames[i - 1].time_ns) {
+            fail Error { detail: "invalid FFV1 frame timing at packet $i" }
+        }
+        let packet = mkv_packet(file, track, i)?
+        try { decoder.decode_into(packet, mut pixels)? } catch {
+            e => fail Error { detail: "FFV1 frame $i: $e" },
+        }
+        std.sys.Fs.write_all(output, pixels)?
+    }
+    if std.sys.Fs.size(output)? != stride * t.frames.len() {
+        fail Error { detail: "incomplete FFV1 video output" }
+    }
+}

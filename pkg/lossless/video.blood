@@ -1,0 +1,52 @@
+namespace media.lossless
+
+/// Validate packed YUV420P geometry without allocating encoder state or reading the file.
+fn video_stride(width: u64, height: u64) -> u64 fails { Error } {
+    let size = ffv1.Size { width, height }
+    try { size.byte_len()? } catch {
+        e => fail Error { detail: "FFV1: $e (use even dimensions from 16 to 4096)" },
+    }
+}
+
+fn video_count(width: u64, height: u64, len: u64) -> u64 fails { Error } {
+    let stride = video_stride(width, height)?
+    if len == 0 || len % stride != 0 {
+        fail Error { detail: "expected complete YUV420P frames of $stride bytes" }
+    }
+    len / stride
+}
+
+/// Read into the same allocation on every iteration.
+fn encode_video(fd: std.os.Fd, count: u64, width: u64, height: u64, rate: media.Rate,
+                spool: std.os.Fd, mut index: Packets) -> mkvwrite.TrackInfo
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    encode_frames(width, height, count, rate, spool, mut index, { i, stride, mut pixels =>
+        if i == 0 { pixels.reserve(stride) }
+        read_unit(fd, i * stride, stride, mut pixels)?
+    })?
+}
+
+/// The spool owns each payload before encode_into clears the packet for the next frame.
+fn encode_frames(width: u64, height: u64, count: u64, rate: media.Rate,
+                 spool: std.os.Fd, mut index: Packets,
+                 fill: |u64, u64, mut std.bytes.Bytes| -> () fails E) -> mkvwrite.TrackInfo
+    needs { std.sys.Fs } fails { Error, std.sys.IoError, E } {
+    let size = ffv1.Size { width, height }
+    let encoder = try { ffv1.Encoder.new(size, ffv1.EncoderOptions {})? } catch {
+        e => fail Error { detail: "FFV1: $e" },
+    }
+    let stride = encoder.frame_bytes()
+    let pixels = std.bytes.Bytes.new()
+    let packet = Vec.new<u8>()
+    for i in 0..count {
+        fill(i, stride, mut pixels)?
+        try { encoder.encode_into(pixels, mut packet)? } catch {
+            e => fail Error { detail: "FFV1 frame $i: $e" },
+        }
+        index.append(spool, 0, rate.pts_ms(i.to_u32()), packet)?
+    }
+    mkvwrite.TrackInfo {
+        kind: 1, codec: "V_FFV1", private: encoder.configuration(), width, height
+        rate: 0, channels: 0, bit_depth: 0, default_ns: rate.duration_ns(), delay_ns: 0, preroll_ns: 0
+    }
+}

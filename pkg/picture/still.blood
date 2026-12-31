@@ -1,0 +1,91 @@
+namespace media.picture
+
+/// Compressed bytes. The official codec also limits uncompressed pixels and chunk count.
+pub const INPUT_LIMIT: u64 = 64 * 1024 * 1024
+priv const MAX_SIDE: u64 = 16384
+
+@derive(std.Json)
+pub struct Info {
+    pub codec_name: str
+    pub width: u32
+    pub height: u32
+    pub channels: u8
+    pub has_alpha: bool
+}
+
+priv fn check_size(width: u64, height: u64) fails { Error } {
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+        fail Error { detail: "image dimensions must be 1..16384 per side" }
+    }
+    try {
+        let _ = image.pixel_bytes(width.to_u32(), height.to_u32(), image.DEFAULT_MAX_PIXELS)?
+    } catch {
+        e => fail Error { detail: "image dimensions: $e" },
+    }
+}
+
+/// Header metadata describes the encoded samples, before conversion to RGBA8.
+/// Like FFmpeg, report a single JPEG picture as mjpeg.
+pub fn inspect(data: [u8]) -> Info fails { Error } {
+    if data.len() > INPUT_LIMIT { fail Error { detail: "image input exceeds 64 MiB" } }
+    let h = try { image.inspect(data, image.Caps.default())? } catch {
+        e => fail Error { detail: "image header: $e" },
+    }
+    let codec_name = match h.format {
+        .Png => "png",
+        .Jpeg => "mjpeg",
+        _ => fail Error { detail: "expected a PNG or JPEG picture" },
+    }
+    check_size(h.w.to_u64(), h.h.to_u64())?
+    Info { codec_name, width: h.w, height: h.h, channels: h.channels, has_alpha: h.has_alpha }
+}
+
+/// Preserve straight RGBA8 channels and skip the image package's identity clone.
+/// Lanczos uses premultiplied samples while filtering transparent edges.
+pub fn resize(move pic: image.Image, width: u64, height: u64) -> image.Image fails { Error } {
+    if pic.w.to_u64() > MAX_SIDE || pic.h.to_u64() > MAX_SIDE {
+        fail Error { detail: "source image exceeds 16384 pixels per side" }
+    }
+    try { let _ = image.source_bytes(pic, image.DEFAULT_MAX_PIXELS)? } catch {
+        e => fail Error { detail: "invalid RGBA image: $e" },
+    }
+    if (width == 0 && height == 0) || (width == pic.w.to_u64() && height == pic.h.to_u64()) {
+        return move pic
+    }
+    check_size(width, height)?
+    try { image.resample(pic, width.to_u32(), height.to_u32(), .Lanczos)? } catch {
+        e => fail Error { detail: "image scale: $e" },
+    }
+}
+
+/// A 0x0 request keeps the input dimensions. EXIF orientation and ICC are not applied.
+pub fn rgba(data: [u8], width: u64, height: u64) -> image.Image fails { Error } {
+    if width != 0 || height != 0 { check_size(width, height)? }
+    let _ = inspect(data)?
+    let pic = try { image.decode(data, image.Caps.default())? } catch {
+        e => fail Error { detail: "image decode: $e" },
+    }
+    resize(move pic, width, height)?
+}
+
+/// Match convert.sh's JPEG quality. The official encoder discards alpha without a matte.
+pub fn encode(pic: image.Image, ext: str) -> Vec<u8> fails { Error } {
+    check_size(pic.w.to_u64(), pic.h.to_u64())?
+    try {
+        match ext {
+            "png" => image.png_encode(pic)?,
+            "jpg" | "jpeg" => image.jpeg_encode(pic, 90)?,
+            _ => fail Error { detail: "expected .png, .jpg or .jpeg output" },
+        }
+    } catch {
+        image.Error.Malformed => fail Error { detail: "invalid RGBA image" },
+        image.Error.Unsupported => fail Error { detail: "unsupported image layout" },
+        image.Error.PixelLimit { .. } => fail Error { detail: "image exceeds pixel limit" },
+        _ => ?,
+    }
+}
+
+pub fn convert(data: [u8], ext: str, width: u64, height: u64) -> Vec<u8> fails { Error } {
+    let pic = rgba(data, width, height)?
+    encode(pic, ext)?
+}

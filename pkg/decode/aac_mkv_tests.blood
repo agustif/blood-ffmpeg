@@ -1,0 +1,23 @@
+namespace media.decode
+
+priv fn aac_frame(ns: u64, discard: u64) -> mkvread.MkvFrame {
+    mkvread.MkvFrame { at: 0, size: 6, time_ns: ns, duration_ns: 0, key: true, discard_ns: discard }
+}
+
+test "Matroska AAC rounds both edit boundaries to whole samples" {
+    let stereo = [aac_frame(0, 0), aac_frame(21000000, 2666667)]
+    assert aac_window(stereo, 21333333, 48000)? == (1024u64, 1920u64)
+    let mono = [aac_frame(0, 0), aac_frame(23000000, 17959184)]
+    assert aac_window(mono, 23219955, 44100)? == (1024u64, 1256u64)
+    assert aac_window([aac_frame(0, 0)], 0, 44100)? == (0u64, 1024u64)
+}
+
+test "Matroska AAC refuses gaps, intermediate trims and invalid delay" {
+    let first = aac_frame(0, 0)
+    assert aac_window([first, aac_frame(22333333, 0)], 0, 48000)? == (0u64, 2048u64)
+    assert (try aac_window([first, aac_frame(22333334, 0)], 0, 48000)) is .Err
+    assert (try aac_window([aac_frame(0, 1), aac_frame(21000000, 0)], 0, 48000)) is .Err
+    assert (try aac_window([first], std.u64.MAX, 48000)) is .Err
+    assert (try aac_window([first], 21333333, 48000)) is .Err
+    assert (try aac_window([aac_frame(0, 21333333)], 0, 48000)) is .Err
+}

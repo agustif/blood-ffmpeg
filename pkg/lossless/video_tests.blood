@@ -1,0 +1,61 @@
+namespace media.lossless
+
+test "raw video rejects invalid geometry, empty input and partial frames" {
+    assert (try video_count(15, 16, 384)) is .Err
+    assert (try video_count(16, 17, 384)) is .Err
+    assert (try video_count(4098, 4096, 384)) is .Err
+    assert (try video_count(16, 16, 0)) is .Err
+    assert (try video_count(16, 16, 383)) is .Err
+    assert (try video_count(16, 16, 385)) is .Err
+    assert video_count(16, 16, 384)? == 1
+    assert video_count(4096, 4096, 25165824 * 12)? == 12
+}
+
+test "FFV1 spools distinct reusable frames with absolute NTSC timestamps" {
+    provide { std.sys.MemFs } {
+        let pixels: Vec<u8> = [(i / 384).to_u8() for i in 0u64..1152]
+        std.sys.Fs.write("/source.yuv", pixels)?
+        let fd = std.sys.Fs.open("/source.yuv", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let spool = std.sys.Fs.open("/packets", .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move spool)
+        let index = Packets.new()
+        let rate = media.Rate.new(30000, 1001)?
+        let track = encode_video(fd, 3, 16, 16, rate, spool, mut index)?
+        assert track.codec == "V_FFV1" && track.default_ns == 33366666
+        assert index.frames.len() == 3
+        let decoder = ffv1.Decoder.new(ffv1.Size { width: 16, height: 16 }, track.private)?
+        let times: Vec<u64> = [0, 33, 67]
+        let at: u64 = 0
+        for i in 0u64..3 {
+            let frame = index.frames[i]
+            assert frame.track == 0 && frame.key && frame.time_ms == times[i]
+            let data = std.sys.Fs.read_exact_at(spool, at, frame.len)?
+            let decoded = decoder.decode(data)?
+            assert std.bytes.eq(decoded, pixels[i * 384..(i + 1) * 384])
+            at += frame.len
+        }
+        assert std.sys.Fs.size(spool)? == at
+    }
+}
+
+test "truncated second frame never enters the packet index" {
+    provide { std.sys.MemFs } {
+        let input = std.sys.Fs.open("/source.yuv", .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move input)
+        let spool = std.sys.Fs.open("/packets", .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move spool)
+        std.sys.Fs.write_all(input, std.bytes.Bytes.zeroed(767))?
+        let index = Packets.new()
+        let rate = media.Rate.new(25, 1)?
+        let refused = try {
+            let _ = encode_video(input, 2, 16, 16, rate, spool, mut index)?
+            false
+        } catch {
+            Error { .. } => true,
+            _ => ?,
+        }
+        assert refused && index.frames.len() == 1
+        assert std.sys.Fs.size(spool)? == index.frames[0].len
+    }
+}

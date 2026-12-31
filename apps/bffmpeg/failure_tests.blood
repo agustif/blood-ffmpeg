@@ -1,0 +1,175 @@
+namespace bffmpeg
+
+// Route only the selected real write into a full SimDisk. Every other operation
+// forwards to Blood's standard simulator, including removal and descriptor close.
+@derive(Copy, Eq)
+priv enum WriteSite { Spool, Header, Cluster, Cues, PartialCluster }
+
+priv layer FullAt(move site: WriteSite): std.sys.Fs needs { std.sys.Fs, std.sim.Disk } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let stat = std.sys.Fs.stat_fd(fd)?
+        let id = if bytes.len() < 4 { 0u32 } else { std.bytes.load_u32_be(bytes, 0) }
+        let cluster = stat.nlink == 1 && stat.len > 0 && id == 0x1f43b675
+        let full = match site {
+            .Spool => stat.nlink == 0,
+            .Header => stat.nlink == 1 && stat.len == 0 && id == 0x1a45dfa3,
+            .Cluster => cluster,
+            .Cues => stat.nlink == 1 && stat.len > 0 && id == 0x1c53bb6b,
+            .PartialCluster => false,
+        }
+        if full {
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+        } else if site == .PartialCluster && cluster {
+            // One frame gives three descriptor writes up through the first cluster.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: 3 })
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+priv fn failed_write(site: WriteSite) needs { std.r#test.Asserts, std.sys.Fs, std.sim.Disk }
+    fails { std.sys.IoError, media.InvalidRate, media.lossless.Error, media.remux.Error, media.decode.Error, media.picture.Error } {
+    let pixels = std.bytes.Bytes.zeroed(384).into_vec()
+    std.sys.Fs.write("/source.yuv", pixels)?
+    let raw = media.lossless.Raw {
+        width: 16, height: 16, rate: media.Rate.new(25, 1)?, video: "/source.yuv", audio: .None
+    }
+    let selected = site
+    let code = provide { FullAt(move selected) } {
+        try {
+            publish("/output.mkv", .Lossless(raw.clone()))?
+            0i32
+        } catch {
+            std.sys.IoError { kind: .Other { code }, .. } => code,
+            _ => ?,
+        }
+    }
+    assert code == (if site == .PartialCluster { std.os.EIO } else { std.os.ENOSPC })
+    assert !std.sys.Fs.exists("/output.mkv")?
+    assert std.sys.Fs.list("/")?.len() == 1
+    assert std.sys.Fs.read("/source.yuv")? == pixels
+    // Filling the entire remaining budget exposes leaked anonymous packet data.
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: pixels.len() + 1 })
+    std.sys.Fs.write("/probe", b"x")?
+    std.sys.Fs.remove("/probe")?
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    publish("/output.mkv", .Lossless(move raw))?
+    assert std.sys.Fs.stat("/output.mkv")?.len > 0
+    assert std.sys.Fs.list("/")?.len() == 2
+}
+
+test "publish cleans up after an exhausted anonymous packet spool" {
+    provide { std.sim.SimDisk, std.sys.SimFs } { failed_write(.Spool)? }
+}
+
+test "publish cleans up after a full disk at the Matroska header" {
+    provide { std.sim.SimDisk, std.sys.SimFs } { failed_write(.Header)? }
+}
+
+test "publish cleans up after a full disk at the first cluster after the header" {
+    provide { std.sim.SimDisk, std.sys.SimFs } { failed_write(.Cluster)? }
+}
+
+test "publish cleans up after a partial cluster write" {
+    provide { std.sim.SimDisk, std.sys.SimFs } { failed_write(.PartialCluster)? }
+}
+
+test "publish cleans up after a full disk at the Matroska cue tail" {
+    provide { std.sim.SimDisk, std.sys.SimFs } { failed_write(.Cues)? }
+}
+
+// Blood std/perf/paired_tests.blood forwards the close before injecting the error.
+// Buffered output owns a single descriptor, isolating the final close from codec I/O.
+priv layer FailFinalClose: std.sys.Fs needs { std.sys.Fs } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+        fail std.sys.io(.Other { code: std.os.EIO }, "/close")
+    }
+    ..
+}
+
+test "publish returns the staging close error without exposing completed bytes" {
+    provide { std.sys.MemFs } {
+        let rejected = provide { FailFinalClose } {
+            try { publish("/out", .Buffered(b"ready"))?; false } catch {
+                std.sys.IoError { path, kind: .Other { code } } => path == "/close" && code == std.os.EIO,
+                _ => ?,
+            }
+        }
+        assert rejected
+        assert std.sys.Fs.list("/")?.is_empty()
+        publish("/out", .Buffered(b"retry"))?
+        assert std.sys.Fs.read_text("/out")? == "retry"
+    }
+}
+
+priv layer WinAtLink: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if std.sys.Fs.exists_os(to)? { fail std.sys.io(.Invalid, "published before link") }
+        std.sys.Fs.write_os(to, b"winner")?
+        std.sys.Fs.link_os(from, to)?
+    }
+    ..
+}
+
+test "publish loses a race exactly at link without replacing the competing file" {
+    provide { std.sys.MemFs } {
+        let rejected = provide { WinAtLink } {
+            try { publish("/out", .Buffered(b"loser"))?; false } catch {
+                std.sys.IoError { kind, .. } => kind is .Exists,
+                _ => ?,
+            }
+        }
+        assert rejected
+        assert std.sys.Fs.read_text("/out")? == "winner"
+        assert std.sys.Fs.list("/")?.len() == 1
+        assert std.sys.Fs.stat("/out")?.nlink == 1
+    }
+}
+
+priv layer NoLinks: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.NotPermitted, to.display_safe())
+    }
+    ..
+}
+
+test "publish refuses unavailable hard links and a missing parent directory" {
+    provide { std.sys.MemFs } {
+        let unavailable = provide { NoLinks } {
+            try { publish("/out", .Buffered(b"done"))?; false } catch {
+                std.sys.IoError { path, kind } => path == "/out" && (kind is .NotPermitted),
+                _ => ?,
+            }
+        }
+        let missing = try { publish("/none/out", .Buffered(b"done"))?; false } catch {
+            std.sys.IoError { kind, .. } => kind is .NotFound,
+            _ => ?,
+        }
+        assert unavailable && missing
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}
+
+priv layer NoStaging: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, _how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, path.display_safe())
+    }
+    ..
+}
+
+test "publish preserves existing data in a directory denying staging file creation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/out", b"existing")?
+        let denied = provide { NoStaging } {
+            try { publish("/out", .Buffered(b"replacement"))?; false } catch {
+                std.sys.IoError { path, kind } => path == "/out" && (kind is .Denied),
+                _ => ?,
+            }
+        }
+        assert denied
+        assert std.sys.Fs.read_text("/out")? == "existing"
+        assert std.sys.Fs.list("/")?.len() == 1
+    }
+}

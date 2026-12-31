@@ -1,0 +1,29 @@
+namespace media.lossless
+
+/// Retain the identity of the open file for the duration of both encoding passes.
+fn input_size(fd: std.os.Fd) -> std.sys.Stat needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) { fail Error { detail: "expected a regular input file" } }
+    if stat.len == 0 { fail Error { detail: "empty input file" } }
+    if stat.file_id() is .None { fail Error { detail: "input file identity unavailable" } }
+    stat
+}
+
+/// Follow Bloodmpeg's open_checked contract on the borrowed descriptor.
+fn unchanged(fd: std.os.Fd, before: std.sys.Stat) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let now = input_size(fd)?
+    if now.file_id() != before.file_id() || now.len != before.len || now.modified != before.modified {
+        fail Error { detail: "input changed during encoding" }
+    }
+}
+
+/// Fs.read_at appends and returns fewer bytes only at EOF. Never pass a partial unit to a codec.
+fn read_unit(fd: std.os.Fd, at: u64, len: u64, mut data: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    data.clear()
+    let got = std.sys.Fs.read_at(fd, at, len, mut data)?
+    if got != len {
+        data.clear()
+        fail Error { detail: "short input at byte $at: expected $len bytes, read $got" }
+    }
+}

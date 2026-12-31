@@ -1,0 +1,45 @@
+namespace media.remux
+
+priv fn matrix_bytes(values: [u32; 9]) -> Vec<u8> {
+    let matrix = Vec.new<u8>()
+    for value in values { matrix.push_u32_be(value) }
+    matrix
+}
+
+test "MP4 identity omits Matroska projection" {
+    assert roll_payload(mp4read.identity_matrix(), 0, 0)?.is_empty()
+}
+
+test "quarter turns match FFmpeg 9.1 ProjectionPoseRoll bytes" {
+    let plus = 65536u32
+    let minus = 0xffff0000u32
+    let w = 640u32 << 16
+    let h = 360u32 << 16
+    for translated in [false, true] {
+        let x = if translated { w } else { 0u32 }
+        let y = if translated { h } else { 0u32 }
+        let left = matrix_bytes([0, minus, 0, plus, 0, 0, 0, x, 0x40000000])
+        let half = matrix_bytes([minus, 0, 0, 0, minus, 0, x, y, 0x40000000])
+        let right = matrix_bytes([0, plus, 0, minus, 0, 0, y, 0, 0x40000000])
+        let a = roll_payload(left, w.to_u64(), h.to_u64())?
+        let b = roll_payload(half, w.to_u64(), h.to_u64())?
+        let c = roll_payload(right, w.to_u64(), h.to_u64())?
+        assert std.bytes.eq(a, [0x76, 0x75, 0x88, 0x40, 0x56, 0x80, 0, 0, 0, 0, 0])
+        assert std.bytes.eq(b, [0x76, 0x75, 0x88, 0x40, 0x66, 0x80, 0, 0, 0, 0, 0])
+        assert std.bytes.eq(c, [0x76, 0x75, 0x88, 0xc0, 0x56, 0x80, 0, 0, 0, 0, 0])
+    }
+}
+
+test "refuse malformed or unrepresentable display transforms" {
+    assert (try roll_payload(b"short", 0, 0)) is .Err
+    let identity = mp4read.identity_matrix()
+    for i in 0..36 {
+        let changed = identity.clone()
+        changed[i] = changed[i] ^ 1
+        assert (try roll_payload(changed, 0, 0)) is .Err
+    }
+    let mirror = matrix_bytes([65536, 0, 0, 0, 0xffff0000, 0, 0, 0, 0x40000000])
+    assert (try roll_payload(mirror, 0, 0)) is .Err
+    let misplaced = matrix_bytes([0, 0xffff0000, 0, 65536, 0, 0, 0, 65536, 0x40000000])
+    assert (try roll_payload(misplaced, 640 << 16, 360 << 16)) is .Err
+}

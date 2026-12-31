@@ -1,0 +1,12 @@
+Package {
+    name: "media.remux"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "media.mux", caps: [.Fs] }
+        Dep { name: "mp4read", caps: [.Fs] }
+        Dep { name: "mkvwrite", caps: [] }
+        Dep { name: "avchead", source: .Git { url: "https://github.com/HarjjotSinghh/bloodmpeg.git", rev: "f1d9c8c057e4ca782f37001e9663264dd3584112", path: "avchead" }, caps: [] }
+        Dep { name: "timeline", source: .Blood }
+    ]
+}

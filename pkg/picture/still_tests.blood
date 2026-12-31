@@ -1,0 +1,51 @@
+namespace media.picture
+
+priv fn tile() -> image.Image {
+    image.Image { w: 2, h: 2, pixels: [
+        1, 2, 3, 0, 0, 255, 0, 85,
+        0, 0, 255, 170, 241, 242, 243, 255,
+    ] }
+}
+
+test "identity PNG preserves every straight channel including invisible RGB" {
+    let source = tile()
+    let file = encode(source, "png")?
+    let info = inspect(file)?
+    assert info.codec_name == "png" && info.channels == 4 && info.has_alpha
+    assert info.width == 2 && info.height == 2
+    let again = convert(file, "png", 0, 0)?
+    assert rgba(again, 2, 2)?.pixels == source.pixels
+}
+
+test "JPEG output uses straight RGB without alpha and both suffixes agree" {
+    let source = image.Image { w: 1, h: 1, pixels: [255, 0, 0, 0] }
+    let png = encode(source, "png")?
+    let jpeg = convert(png, "jpg", 3, 5)?
+    assert jpeg == convert(png, "jpeg", 3, 5)?
+    let h = inspect(jpeg)?
+    assert h.width == 3 && h.height == 5 && h.channels == 3 && !h.has_alpha
+    assert h.codec_name == "mjpeg"
+    let pixels = rgba(convert(png, "jpeg", 0, 0)?, 0, 0)?.pixels
+    assert pixels[0] >= 250 && pixels[1] < 5 && pixels[2] < 5 && pixels[3] == 255
+    assert inspect(convert(jpeg, "png", 2, 3)?)?.width == 2
+}
+
+test "still scaling matches the official Lanczos raster and preserves alpha" {
+    let src = tile()
+    let expected = image.resample(src, 7, 3, .Lanczos)?
+    let scaled = convert(encode(src, "png")?, "png", 7, 3)?
+    let result = rgba(scaled, 0, 0)?
+    assert result.w == 7 && result.h == 3 && result.pixels == expected.pixels
+}
+
+test "refuse invalid data and validate dimensions before narrowing to u32" {
+    assert (try inspect(b"")) is .Err
+    assert (try rgba(b"\x89PNG", 0, 0)) is .Err
+    assert (try rgba(b"\xFF\xD8\xFF", 0, 0)) is .Err
+    assert (try inspect(b"P6\n1 1\n255\nabc")) is .Err
+    assert (try encode(tile(), "gif")) is .Err
+    assert (try resize(image.Image { w: 2, h: 2, pixels: [] }, 0, 0)) is .Err
+    for (w, h) in [(0u64, 1u64), (1, 0), (1, 16385), (16385, 1), (8192, 8192), (4294967297, 1), (1, std.u64.MAX)] {
+        assert (try resize(tile(), w, h)) is .Err
+    }
+}

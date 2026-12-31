@@ -1,0 +1,176 @@
+namespace media.remux
+
+/// Two unequal packet sizes make swapping offsets observable.
+priv fn writer_source() -> mp4read.TrackFile fails { mp4read.Error } {
+    let info = mp4read.TrackInfo {
+        sound: true, scale: 48000, language: 0, name: [], entry: [], kind: [], setup: [], setup_kind: []
+        rate: 48000, channels: 2, pcm: .None, mask: 0, matrix: [], shown_width: 0, shown_height: 0
+        enabled: true, spans: [mp4read.Span { at: 1, size: 2 }, mp4read.Span { at: 0, size: 1 }]
+        deltas: [48000, 48000], shifts: [], keys: [], wait: 0, start: 0, length: 0
+    }
+    mp4read.track_held(move info, [7, 8, 9])?
+}
+
+priv fn writer_frames() -> Vec<mkvwrite.FrameInfo> {
+    [
+        mkvwrite.FrameInfo { track: 0, time_ms: 0, len: 2, key: true, discard_ns: 0, duration_ms: 0 },
+        mkvwrite.FrameInfo { track: 0, time_ms: 1000, len: 1, key: true, discard_ns: 0, duration_ms: 0 },
+    ]
+}
+
+priv fn writer_track() -> mkvwrite.TrackInfo {
+    mkvwrite.TrackInfo {
+        kind: 2, codec: "A_AAC", private: [0x11, 0x90], width: 0, height: 0
+        rate: 48000, channels: 2, bit_depth: 0, default_ns: 0, delay_ns: 0, preroll_ns: 0
+    }
+}
+
+test "a rejected plan writes no bytes to the caller's staging file" {
+    provide { std.sys.MemFs } {
+        let source = writer_source()?
+        let frames = writer_frames()
+        frames[0].time_ms = 1100
+        let tracks: Vec<mkvwrite.TrackInfo> = [writer_track()]
+        let fd = std.sys.Fs.open("/out.mkv", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let rejected = try { write(source, [0], [[]], tracks, frames, 2000.0, fd)?; false } catch {
+            Error { .. } => true,
+            _ => ?,
+        }
+        assert rejected
+        assert std.sys.Fs.size(fd)? == 0
+    }
+}
+
+test "copy rejects mismatched counts, sizes and tracks before planning" {
+    let source = writer_source()?
+    let frames = writer_frames()
+    assert (try sample_bases(source, [0], [[]], frames.view_of()[..1])) is .Err
+    frames[1].track = 1
+    assert (try sample_bases(source, [0], [[]], frames)) is .Err
+    frames[1].track = 0
+    frames[1].len = 2
+    assert (try sample_bases(source, [0], [[]], frames)) is .Err
+}
+
+test "interleaved tracks recover sample indices from the original grouped order" {
+    provide { std.sys.MemFs } {
+        let source = writer_source()?
+        let second = source.tracks[0].clone()
+        second.spans = [mp4read.Span { at: 0, size: 3 }]
+        source.tracks.push(move second)
+        let frames = writer_frames()
+        frames.push(mkvwrite.FrameInfo { track: 1, time_ms: 500, len: 3, key: true, discard_ns: 0, duration_ms: 0 })
+        let tracks: Vec<mkvwrite.TrackInfo> = [writer_track(), writer_track()]
+        let packets: Vec<Vec<u8>> = [[8, 9], [7], [7, 8, 9]]
+        let expected = mkvwrite.mux_tracks(tracks, frames, packets, 2000.0)?
+        let fd = std.sys.Fs.open("/both.mkv", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        write(source, [0, 1], [[], []], tracks, frames, 2000.0, fd)?
+        assert std.sys.Fs.read("/both.mkv")? == expected
+    }
+}
+
+test "selected tracks can skip and reorder equal-size samples with distinct payloads" {
+    provide { std.sys.MemFs } {
+        let source = writer_source()?
+        let omitted = source.tracks[0].clone()
+        omitted.spans = [mp4read.Span { at: 0, size: 3 }]
+        source.tracks.push(move omitted)
+        let first = source.tracks[0].clone()
+        first.spans = [mp4read.Span { at: 0, size: 2 }, mp4read.Span { at: 2, size: 1 }]
+        source.tracks.push(move first)
+        let frames = writer_frames()
+        for frame in writer_frames() {
+            frames.push(mkvwrite.FrameInfo { track: 1, time_ms: frame.time_ms + 500, ..frame })
+        }
+        let tracks: Vec<mkvwrite.TrackInfo> = [writer_track(), writer_track()]
+        let packets: Vec<Vec<u8>> = [[7, 8], [9], [8, 9], [7]]
+        let expected = mkvwrite.mux_tracks(tracks, frames, packets, 2000.0)?
+        let fd = std.sys.Fs.open("/selected.mkv", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        write(source, [2, 0], [[], []], tracks, frames, 2000.0, fd)?
+        assert std.sys.Fs.read("/selected.mkv")? == expected
+    }
+}
+
+test "missing source and inconsistent selection fail before the header" {
+    provide { std.sys.MemFs } {
+        let source = writer_source()?
+        let frames = writer_frames()
+        assert (try sample_bases(source, [], [], frames)) is .Err
+        assert (try sample_bases(source, [0, 1], [[], []], frames)) is .Err
+        let fd = std.sys.Fs.open("/invalid.mkv", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let tracks: Vec<mkvwrite.TrackInfo> = [writer_track()]
+        for indexes in [[std.u64.MAX], [1u64]] {
+            assert try { write(source, indexes, [[]], tracks, frames, 2000.0, fd)?; false } catch {
+                Error { .. } => true, _ => ?,
+            }
+        }
+        assert try { write(source, [0], [[]], [], frames, 2000.0, fd)?; false } catch {
+            Error { .. } => true, _ => ?,
+        }
+        assert std.sys.Fs.size(fd)? == 0
+    }
+}
+
+/// Sample 0 and sample 2 are empty timing markers around one-byte "A".
+/// A second text track has a different gap pattern and one-byte "D".
+priv fn writer_with_text() -> mp4read.TrackFile fails { mp4read.Error } {
+    let source = writer_source()?
+    let audio = source.tracks[0].clone()
+    let file = mp4read.track_held(move audio, [7, 8, 9, 0, 0, 0, 1, 65, 0, 0, 0, 2, 66, 67, 0, 1, 68])?
+    let text = source.tracks[0].clone()
+    text.sound = false
+    text.handler = b"sbtl".to_vec()
+    text.kind = b"tx3g".to_vec()
+    text.spans = [
+        mp4read.Span { at: 3, size: 2 }, mp4read.Span { at: 5, size: 3 },
+        mp4read.Span { at: 8, size: 2 }, mp4read.Span { at: 10, size: 4 },
+    ]
+    let second = text.clone()
+    second.spans = [mp4read.Span { at: 14, size: 3 }, mp4read.Span { at: 3, size: 2 }]
+    file.tracks.push(move text)
+    file.tracks.push(move second)
+    file
+}
+
+test "two reordered subtitle tracks skip gaps while audio keeps every sample" {
+    provide { std.sys.MemFs } {
+        let file = writer_with_text()?
+        let text = mkvwrite.TrackInfo {
+            kind: 17, codec: "S_TEXT/UTF8", private: [], width: 0, height: 0
+            rate: 0, channels: 0, bit_depth: 0, default_ns: 0, delay_ns: 0, preroll_ns: 0
+        }
+        let tracks: Vec<mkvwrite.TrackInfo> = [text.clone(), writer_track(), move text]
+        let cue = mkvwrite.FrameInfo { track: 0, time_ms: 10, len: 1, key: true, discard_ns: 0, duration_ms: 100 }
+        let frames: Vec<mkvwrite.FrameInfo> = [cue]
+        for frame in writer_frames() { frames.push(mkvwrite.FrameInfo { track: 1, ..frame }) }
+        frames.push(mkvwrite.FrameInfo { track: 2, time_ms: 15, ..cue })
+        frames.push(mkvwrite.FrameInfo { track: 2, time_ms: 1100, len: 2, ..cue })
+        let packets: Vec<Vec<u8>> = [[68], [8, 9], [7], [65], [66, 67]]
+        let expected = mkvwrite.mux_tracks(tracks, frames, packets, 2000.0)?
+        let fd = std.sys.Fs.open("/captions.mkv", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        write(file, [2, 0, 1], [[0], [], [1, 3]], tracks, frames, 2000.0, fd)?
+        assert std.sys.Fs.read("/captions.mkv")? == expected
+    }
+}
+
+test "cue mapping rejects gaps, duplicate samples, invalid ordinals and track mismatches" {
+    let file = writer_with_text()?
+    let frames = writer_frames()
+    frames[0].len = 1
+    frames[1].len = 2
+    assert sample_bases(file, [1], [[1, 3]], frames)? == [0u64]
+    assert (try sample_bases(file, [1], [], frames)) is .Err
+    assert (try sample_bases(file, [1], [[]], frames)) is .Err
+    assert (try sample_bases(file, [0], [[0, 1]], frames)) is .Err
+    assert (try sample_bases(file, [1], [[1, 2]], frames)) is .Err
+    assert (try sample_bases(file, [1], [[1, std.u64.MAX]], frames)) is .Err
+    frames[1].len = 1
+    assert (try sample_bases(file, [1], [[1, 1]], frames)) is .Err
+    frames[0].len = 2
+    assert (try sample_bases(file, [1], [[3, 1]], frames)) is .Err
+}

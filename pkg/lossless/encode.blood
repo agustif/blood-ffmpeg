@@ -1,0 +1,66 @@
+namespace media.lossless
+
+/// Native FLAC and metadata inspection still use the in-memory API.
+pub const INPUT_LIMIT: u64 = 268435456
+
+@derive(Show)
+pub struct Error { pub detail: str }
+
+pub struct Raw {
+    pub width: u64
+    pub height: u64
+    pub rate: media.Rate
+    pub video: str
+    pub audio: Option<str>
+}
+
+priv fn close_audio(move fd: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move fd {
+        .Some(file) => std.sys.Fs.close_quiet(move file),
+        .None => (),
+    }
+}
+
+/// Encode once into an anonymous spool beside the target, then emit planned clusters.
+/// The caller owns an empty staging descriptor and publishes after successful close.
+pub fn encode(raw: Raw, target: str, output: std.os.Fd)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let video = std.sys.Fs.open(raw.video, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move video)
+    let before = input_size(video)?
+    let count = video_count(raw.width, raw.height, before.len)?
+    let sound: Option<std.os.Fd> = match raw.audio {
+        .Some(path) => .Some(std.sys.Fs.open(path, .ReadNonBlock)?),
+        .None => .None,
+    }
+    defer close_audio(move sound)
+    encode_inputs(raw, target, output, video, before, count, sound)?
+}
+
+priv fn encode_inputs(raw: Raw, target: str, output: std.os.Fd, video: std.os.Fd, before: std.sys.Stat,
+                      count: u64, sound: Option<std.os.Fd>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let pcm: Option<std.sys.Stat> = match sound {
+        .Some(fd) => .Some(input_size(fd)?),
+        .None => Option<std.sys.Stat>.None,
+    }
+    let blocks = match pcm {
+        .Some(st) => audio_blocks(st.len)?,
+        .None => 0u64,
+    }
+    if !media.mux.fits(count, blocks) { fail Error { detail: "Matroska packet limit exceeded" } }
+    let spool = open_spool(target)?
+    defer std.sys.Fs.close_quiet(move spool)
+    let index = Packets.new(count + blocks)
+    let tracks: Vec<mkvwrite.TrackInfo> = []
+    tracks.push(encode_video(video, count, raw.width, raw.height, raw.rate, spool, mut index)?)
+    unchanged(video, before)?
+    let end_ms = raw.rate.end_ms(count.to_u32())
+    if sound is .Some(fd) {
+        let .Some(stat) = pcm else { fail Error { detail: "missing PCM metadata" } }
+        let audio = encode_audio(fd, stat.len, spool, mut index)?
+        unchanged(fd, stat)?
+        end_ms = std.num.max(end_ms, stat.len.to_f64() / 192.0)
+        tracks.push(move audio)
+    }
+    index.emit(spool, tracks, end_ms, output)?
+}

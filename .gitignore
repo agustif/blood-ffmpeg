@@ -1,0 +1,33 @@
+build/
+.DS_Store
+.rift
+
+# Keep the reviewed reader visible even on hosts that globally ignore vendor/.
+!/vendor/
+/vendor/*
+!/vendor/mkvread/
+!/vendor/mkvread/**
+!/vendor/mkvwrite/
+!/vendor/mkvwrite/**
+!/vendor/mp4read/
+!/vendor/mp4read/**
+
+# Local tools, credentials and generated artifacts
+/.opencode/
+/.blood/
+/.env
+/.env.*
+/dist/
+*.log
+*.key
+*.pem
+*.p12
+*.yuv
+*.pcm
+*.mkv
+*.mp4
+*.mov
+*.m4a
+*.wav
+*.flac
+*.tar.gz

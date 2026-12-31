@@ -1,0 +1,103 @@
+namespace media.remux
+
+/// Mapping adapted from Bloodmpeg app/mkv_tracks.blood at 3921a51 (MIT).
+/// Share sample entry and SPS validation between stream copy and raw decoding.
+pub fn avc_profile(t: mp4read.TrackInfo) -> avchead.Config fails { Error } {
+    if !t.pictures() || !std.bytes.eq(t.kind, b"avc1") || !std.bytes.eq(t.setup_kind, b"avcC") {
+        fail Error { detail: "expected an avc1 video track with avcC" }
+    }
+    let entry = t.entry.view_of()
+    if entry.len() < 86 || std.bytes.load_u32_be(entry, 0).to_u64() != entry.len() {
+        fail Error { detail: "invalid or extended AVC sample entry" }
+    }
+    if t.setup.len() > 1048576 { fail Error { detail: "AVC configuration exceeds 1 MiB" } }
+    let config = try { avchead.parse(t.setup)? } catch {
+        avchead.Error { reason } => fail Error { detail: "avcC: $reason" },
+    }
+    let width = std.bytes.load_u16_be(entry, 32).to_u64()
+    let height = std.bytes.load_u16_be(entry, 34).to_u64()
+    if width != config.width || height != config.height {
+        fail Error { detail: "AVC sample entry and SPS dimensions disagree" }
+    }
+    config
+}
+
+/// Matroska accepts the original avcC record and length-prefixed samples.
+fn video(t: mp4read.TrackInfo) -> mkvwrite.TrackInfo fails { Error } {
+    let config = avc_profile(t)?
+    let info = mkvwrite.TrackInfo {
+        kind: 1, codec: "V_MPEG4/ISO/AVC", private: t.setup.clone(), width: config.width, height: config.height
+        rate: 0, channels: 0, bit_depth: 0, default_ns: track_duration_ns(t)?
+        delay_ns: 0, preroll_ns: 0, projection: projection(t)?
+    }
+    avc_display(mut info, t.entry[86..], t.shown_width, t.shown_height)?
+    info
+}
+
+/// Prefer the sample entry's pixel ratio over the rounded track header dimensions.
+/// mkvwrite derives the Colour element from SPS when there is no container override.
+priv fn avc_display(mut info: mkvwrite.TrackInfo, boxes: [u8], shown_w: u64, shown_h: u64) fails { Error } {
+    let at: u64 = 0
+    let has_shape = false
+    let has_colour = false
+    while at < boxes.len() {
+        if boxes.len() - at < 8 { fail Error { detail: "incomplete AVC sample entry box" } }
+        let size = std.bytes.load_u32_be(boxes, at).to_u64()
+        if size < 8 || size > boxes.len() - at { fail Error { detail: "invalid AVC sample entry box size" } }
+        let kind = boxes[at + 4..at + 8]
+        let payload = boxes[at + 8..at + size]
+        if std.bytes.eq(kind, b"pasp") {
+            if has_shape || payload.len() != 8 { fail Error { detail: "invalid or repeated pasp box" } }
+            has_shape = true
+            let across = std.bytes.load_u32_be(payload, 0).to_u64()
+            let down = std.bytes.load_u32_be(payload, 4).to_u64()
+            if across == 0 || down == 0 { fail Error { detail: "invalid zero pixel spacing" } }
+            if across != down {
+                let (wide, high) = (across * info.width, down * info.height)
+                avc_aspect(mut info, wide, high)
+            }
+        } else if std.bytes.eq(kind, b"colr") {
+            if has_colour { fail Error { detail: "repeated colr box" } }
+            has_colour = true
+            info.look = avc_colour(payload)?
+        }
+        at += size
+    }
+    if !has_shape && shown_w > 0 && shown_h > 0 && shown_w * info.height != shown_h * info.width {
+        avc_aspect(mut info, shown_w, shown_h)
+    }
+}
+
+/// Each side is bounded by the product of a u16 picture side and u32 spacing.
+priv fn avc_aspect(mut info: mkvwrite.TrackInfo, wide: u64, high: u64) {
+    // Use exact integer dimensions or a reduced display ratio, as Bloodmpeg does.
+    let (a, b) = (wide, high)
+    while b != 0 { let rest = a % b; a = b; b = rest }
+    let (w, h) = (wide / a, high / a)
+    if info.height % h == 0 {
+        info.shown_width = w * (info.height / h)
+        info.shown_height = info.height
+    } else {
+        info.shown_width = w
+        info.shown_height = h
+        info.shown_unit = 3
+    }
+}
+
+priv fn avc_colour(payload: [u8]) -> Vec<u8> fails { Error } {
+    let range = payload.len() == 11 && std.bytes.eq(payload[..4], b"nclx")
+    if !range && !(payload.len() == 10 && std.bytes.eq(payload[..4], b"nclc")) {
+        fail Error { detail: "unsupported or incomplete AVC colr box" }
+    }
+    let body: Vec<u8> = []
+    for (id, offset) in [(0xbbu8, 4u64), (0xba, 6), (0xb1, 8)] {
+        let value = std.bytes.load_u16_be(payload, offset)
+        if value > 255 { fail Error { detail: "unsupported AVC colour code" } }
+        if value != 2 { body.push_bytes([0x55, id, 0x81, value.to_u8()]) }
+    }
+    if range { body.push_bytes([0x55, 0xb9, 0x81, if payload[10] >= 128 { 2u8 } else { 1 }]) }
+    if body.is_empty() { return [] }
+    let out: Vec<u8> = [0x55, 0xb0, 0x80 | body.len().to_u8()]
+    out.push_bytes(body)
+    out
+}

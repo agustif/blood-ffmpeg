@@ -1,0 +1,61 @@
+namespace media.lossless
+
+test "spool disappears before writing and remains readable until close" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/movies")?
+        let fd = open_spool("/movies/out.mkv")?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert std.sys.Fs.list("/movies")?.is_empty()
+        std.sys.Fs.write_all(fd, b"abc")?
+        std.sys.Fs.write_all(fd, b"def")?
+        assert std.sys.Fs.read_exact_at(fd, 2, 3)? == std.bytes.of_str("cde")
+        assert std.sys.Fs.list("/movies")?.is_empty()
+    }
+}
+
+test "spool retries collisions without changing the existing files" {
+    provide { std.sys.MemFs } {
+        let collision = std.os.temp_name("/", "out.mkv", 0, 0)
+        std.sys.write_text(collision, "reserved")?
+        std.sys.write_text("/out.mkv", "original")?
+        let fd = open_spool("/out.mkv")?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, b"data")?
+        assert std.sys.Fs.read_text(collision)? == "reserved"
+        assert std.sys.Fs.read_text("/out.mkv")? == "original"
+        assert std.sys.Fs.list("/")?.len() == 2
+    }
+}
+
+test "spool refuses missing parent and exhausted sibling names" {
+    provide { std.sys.MemFs } {
+        let missing = try {
+            let fd = open_spool("/missing/out.mkv")?
+            std.sys.Fs.close_quiet(move fd)
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is .NotFound }
+        assert missing
+        for n in 0..64 { std.sys.write_text(std.os.temp_name("/", "out.mkv", 0, n), "keep")? }
+        let exhausted = try {
+            let fd = open_spool("/out.mkv")?
+            std.sys.Fs.close_quiet(move fd)
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is .Exists }
+        assert exhausted
+        assert std.sys.Fs.list("/")?.len() == 64
+    }
+}
+
+test "spool refuses invalid target components without leaving names" {
+    provide { std.sys.MemFs } {
+        for target in ["", "/", "/x/", "/x/..", "bad\x00name"] {
+            let refused = try {
+                let fd = open_spool(target)?
+                std.sys.Fs.close_quiet(move fd)
+                false
+            } catch { std.sys.IoError { kind, .. } => kind is .Invalid }
+            assert refused
+        }
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}

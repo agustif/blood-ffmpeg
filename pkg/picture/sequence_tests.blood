@@ -1,0 +1,92 @@
+namespace media.picture
+
+priv fn solid_frame(w: u32, h: u32, value: u8, format: str) -> Vec<u8> fails { Error } {
+    let count = w.to_u64() * h.to_u64() * 4
+    let pixels: Vec<u8> = [if i % 4 == 3 { 255u8 } else { value } for i in 0u64..count]
+    encode(image.Image { w, h, pixels: move pixels }, format)?
+}
+
+test "sequence patterns require one decimal substitution in the final component" {
+    let p = pattern_parts("/tmp/fóto %02d.jpeg")?
+    assert p.path(0) == "/tmp/fóto 00.jpeg"
+    assert p.path(123) == "/tmp/fóto 123.jpeg"
+    assert p.number("fóto 01.jpeg") == .Some(1u64)
+    assert p.number("fóto 123.jpeg") == .Some(123u64)
+    for name in ["fóto 1.jpeg", "fóto 001.jpeg", "fóto x1.jpeg", "fóto +1.jpeg", "fóto 1é.jpeg", "fóto .jpeg"] {
+        assert p.number(name) is .None
+    }
+    let raw = pattern_parts("a%d.PNG")?
+    assert raw.number("a0.PNG") == .Some(0u64)
+    assert raw.number("a01.PNG") is .None
+    for bad in ["", "/", "a.png", "a%00d.png", "a%0d.png", "a%010d.png", "a%d.png/", "a%é.png",
+                "a%03d-%d.jpg", "a%.jpeg", "a%d.bmp", "%d/a%d.png", "a%03f.png", "a\x00%d.png"] {
+        assert (try pattern_parts(bad)) is .Err
+    }
+}
+
+test "a zero-based sequence preserves frame order and checks bounds" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/f01.png", solid_frame(16, 16, 255, "png")?)?
+        std.sys.Fs.write("/f00.png", solid_frame(16, 16, 0, "png")?)?
+        std.sys.Fs.write("/f003.png", b"unrelated")?
+        let seq = sequence("/f%02d.png", 0, 0)?
+        assert seq.width == 16 && seq.height == 16 && seq.count == 2
+        let first = seq.frame(0)?
+        let last = seq.frame(1)?
+        assert first.len() == 384 && last.len() == 384
+        assert first[0] == 16 && last[0] == 235
+        assert try { let _ = seq.frame(2)?; false } catch { Error { .. } => true, _ => ? }
+        assert try { let _ = seq.frame(std.u64.MAX)?; false } catch { Error { .. } => true, _ => ? }
+    }
+}
+
+test "one-based JPEG sequences scale and reject changes to source geometry" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/shots")?
+        std.sys.Fs.write("/shots/1.jpg", solid_frame(23, 19, 100, "jpg")?)?
+        std.sys.Fs.write("/shots/2.jpg", solid_frame(23, 19, 120, "jpg")?)?
+        let seq = sequence("/shots/%d.jpg", 32, 18)?
+        assert seq.count == 2 && seq.width == 32 && seq.height == 18
+        assert seq.frame(0)?.len() == 864
+        assert seq.frame(1)?.len() == 864
+        std.sys.Fs.write("/shots/2.jpg", solid_frame(22, 19, 120, "jpg")?)?
+        assert try { let _ = seq.frame(1)?; false } catch { Error { .. } => true, _ => ? }
+        std.sys.Fs.remove("/shots/2.jpg")?
+        assert try { let _ = seq.frame(1)?; false } catch {
+            std.sys.IoError { kind, .. } => kind is .NotFound,
+            _ => ?,
+        }
+    }
+}
+
+test "sequence rejects gaps, late starts and targets unsuitable for FFV1" {
+    provide { std.sys.MemFs } {
+        let pattern = "/clip%03d.png"
+        let bytes = solid_frame(16, 16, 1, "png")?
+        std.sys.Fs.write("/clip003.png", bytes)?
+        assert try { let _ = sequence(pattern, 0, 0)?; false } catch { Error { .. } => true, _ => ? }
+        std.sys.Fs.write("/clip001.png", bytes)?
+        assert try { let _ = sequence(pattern, 0, 0)?; false } catch { Error { .. } => true, _ => ? }
+        std.sys.Fs.write("/clip002.png", bytes)?
+        assert sequence(pattern, 0, 0)?.count == 3
+        for (w, h) in [(0u64, 18u64), (18, 0), (15, 16), (18, 17), (4098, 16)] {
+            assert try { let _ = sequence(pattern, w, h)?; false } catch { Error { .. } => true, _ => ? }
+        }
+        std.sys.Fs.create_dir("/clip004.png")?
+        assert try { let _ = sequence(pattern, 0, 0)?; false } catch { Error { .. } => true, _ => ? }
+    }
+}
+
+test "missing and substituted image files never yield a partial sequence" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/images")?
+        let pattern = "/images/frame%d.png"
+        assert try { let _ = sequence(pattern, 0, 0)?; false } catch { Error { .. } => true, _ => ? }
+        std.sys.Fs.write("/images/frame0.png", solid_frame(16, 16, 0, "png")?)?
+        let seq = sequence(pattern, 0, 0)?
+        std.sys.Fs.rename("/images/frame0.png", "/images/original.png")?
+        std.sys.Fs.symlink("/images/original.png", "/images/frame0.png")?
+        assert try { let _ = sequence(pattern, 0, 0)?; false } catch { Error { .. } => true, _ => ? }
+        assert try { let _ = seq.frame(0)?; false } catch { std.sys.IoError { .. } => true, _ => ? }
+    }
+}

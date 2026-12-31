@@ -1,0 +1,11 @@
+Package {
+    name: "media.pipeline"
+    version: "0.1.0"
+    caps: [.Fs, .Scheduler]
+    deps: [
+        Dep { name: "media" }
+        Dep { name: "media.picture", caps: [.Fs] }
+        Dep { name: "media.lossless", caps: [.Fs] }
+        Dep { name: "media.decode", caps: [.Fs, .Scheduler] }
+    ]
+}

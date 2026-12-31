@@ -1,0 +1,43 @@
+namespace media.decode
+
+fn mkv_aac(file: mkvread.Mkv, track: u64, output: std.os.Fd)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let t = file.tracks[track]
+    let .Some((rate, channels)) = media.remux.aac_layout(t.private) else {
+        fail Error { detail: "expected Matroska AAC-LC AudioSpecificConfig" }
+    }
+    if t.rate != rate || t.out_rate != rate || t.channels != channels {
+        fail Error { detail: "Matroska AAC track disagrees with AudioSpecificConfig" }
+    }
+    let (first, end) = aac_window(t.frames, t.delay_ns, rate)?
+    let pcm = AacPcm.new(rate, channels, first, end)?
+    for i in 0..t.frames.len() {
+        let packet = mkv_packet(file, track, i)?
+        pcm.write_block(i, packet, output)?
+    }
+}
+
+/// Bloodmpeg 3921a51 app/codec_aac.blood checks continuity before dropping timestamps.
+/// A one-millisecond difference allows independent rounding of CodecDelay and packet PTS.
+fn aac_window(frames: [mkvread.MkvFrame], delay_ns: u64, rate: u64) -> (u64, u64) fails { Error } {
+    if frames.is_empty() || rate == 0 || rate > 96000 { fail Error { detail: "invalid AAC track" } }
+    let n = frames.len()
+    let trim_ns = frames[n - 1].discard_ns
+    // A single LC access unit lasts less than one second at every accepted rate.
+    if delay_ns > 1000000000 || trim_ns > 1000000000 { fail Error { detail: "invalid AAC trim" } }
+    let first = (delay_ns * rate + 500000000) / 1000000000
+    let trim = (trim_ns * rate + 500000000) / 1000000000
+    if first > 1024 || trim >= 1024 || first + trim >= n * 1024 {
+        fail Error { detail: "unsupported AAC delay or final padding" }
+    }
+    for i in 0..n {
+        if i + 1 < n && frames[i].discard_ns != 0 { fail Error { detail: "AAC padding before the final packet" } }
+        // The reader caps the index at two million packets, so the numerator fits u64.
+        let expected = (i * 1024000000000 + rate / 2) / rate
+        let actual = frames[i].time_ns
+        if std.num.max(actual, expected) - std.num.min(actual, expected) > 1000000 {
+            fail Error { detail: "discontinuous AAC timestamps at packet $i" }
+        }
+    }
+    (first, n * 1024 - trim)
+}

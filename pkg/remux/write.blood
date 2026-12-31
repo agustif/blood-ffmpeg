@@ -1,0 +1,70 @@
+namespace media.remux
+
+/// Group by output slot. A/V uses every sample in decode order. Only subtitle
+/// tracks need an index for omitted gaps (Bloodmpeg app/subs_tracks.blood).
+fn sample_bases(file: mp4read.TrackFile, sources: [u64], cues: [Vec<u64>],
+                frames: [mkvwrite.FrameInfo]) -> Vec<u64> fails { Error } {
+    if sources.is_empty() || sources.len() > file.tracks.len() || cues.len() != sources.len() {
+        fail Error { detail: "invalid selected track count" }
+    }
+    let bases = Vec.with_capacity<u64>(sources.len())
+    let at: u64 = 0
+    for slot in 0..sources.len() {
+        let source = sources[slot]
+        if source >= file.tracks.len() { fail Error { detail: "missing MP4 track $source for output $slot" } }
+        let spans = file.tracks[source].spans.view_of()
+        if spans.is_empty() { fail Error { detail: "empty MP4 track $source" } }
+        let text = !cues[slot].is_empty()
+        if text != subtitle_handler(file.tracks[source]) {
+            fail Error { detail: "subtitle sample map disagrees with MP4 track $source" }
+        }
+        bases.push(at)
+        let count = if text { cues[slot].len() } else { spans.len() }
+        for j in 0..count {
+            let sample = if text { cues[slot][j] } else { j }
+            if sample >= spans.len() || (text && j > 0 && sample <= cues[slot][j - 1]) {
+                fail Error { detail: "invalid subtitle sample $sample for MP4 track $source" }
+            }
+            let size = spans[sample].size
+            // Plain mov_text has a two-byte length prefix. The parser checks
+            // the text and the shared muxer checks its actual emitted length.
+            if text && (size <= 2 || size > 65537) {
+                fail Error { detail: "invalid mov_text sample size at frame $at" }
+            }
+            let len = if text { size - 2 } else { size }
+            if at >= frames.len() || frames[at].track != slot || frames[at].len != len {
+                fail Error { detail: "MP4 sample and output packet disagree at frame $at" }
+            }
+            at += 1
+        }
+    }
+    if at != frames.len() { fail Error { detail: "more output packets than source samples" } }
+    bases
+}
+
+/// Like Bloodmpeg's mkv_tracks_job, keep the input track separate from the
+/// output slot. A base per slot avoids a second index for A/V samples.
+fn write(file: mp4read.TrackFile, sources: [u64], cues: [Vec<u64>], tracks: [mkvwrite.TrackInfo], frames: [mkvwrite.FrameInfo],
+         end_ms: f64, output: std.os.Fd) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if tracks.len() != sources.len() { fail Error { detail: "selected and output track counts differ" } }
+    let bases = sample_bases(file, sources, cues, frames)?
+    try {
+        media.mux.write(tracks, frames, end_ms, output, { i =>
+            let slot = frames[i].track
+            let position = i - bases[slot]
+            let text = !cues[slot].is_empty()
+            let sample = if text { cues[slot][position] } else { position }
+            try {
+                let data = file.sample(sources[slot], sample)?
+                if text { Result.Ok(subtitle_packet(data)?) } else { Result.Ok(move data) }
+            } catch {
+                Error { detail } => .Err(media.mux.ReadError.Invalid("MP4 subtitle packet $i: $detail")),
+                mp4read.Error { at, reason } => .Err(media.mux.ReadError.Invalid("MP4 packet $i at byte $at: $reason")),
+                std.sys.IoError { path, kind } => .Err(media.mux.ReadError.Io(std.sys.IoError { path, kind })),
+            }
+        }, extras(file, end_ms)?)?
+    } catch {
+        media.mux.Error { detail } => fail Error { detail },
+        _ => ?,
+    }
+}

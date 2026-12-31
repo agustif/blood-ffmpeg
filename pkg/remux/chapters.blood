@@ -1,0 +1,67 @@
+namespace media.remux
+
+/// UTF-8 is the normal QuickTime chapter title. A BOM selects UTF-16.
+priv fn chapter_title(data: [u8]) -> Vec<u8> fails { Error } {
+    let text = timed_text(data)?
+    if text.len() >= 2 {
+        let bom = std.bytes.load_u16_be(text, 0)
+        if bom == 0xfeff || bom == 0xfffe {
+            if text.len() % 2 != 0 { fail Error { detail: "odd UTF-16 chapter title length" } }
+            let units = Vec.with_capacity<u16>(text.len() / 2 - 1)
+            for i in 1..text.len() / 2 {
+                let at = i * 2
+                units.push(if bom == 0xfeff { std.bytes.load_u16_be(text, at) } else { std.bytes.load_u16_le(text, at) })
+            }
+            let value = try { std.utf16.utf16_to_utf8_strict(units)? } catch {
+                std.Malformed { .. } => fail Error { detail: "invalid UTF-16 chapter title" },
+            }
+            return std.slice.to_vec(std.bytes.of_str(value))
+        }
+    }
+    // extras validates UTF-8 and rejects NULs identically for Nero and QuickTime.
+    if text.len() >= 3 && std.bytes.eq(text[..3], [0xef, 0xbb, 0xbf]) { return std.slice.to_vec(text[3..]) }
+    std.slice.to_vec(text)
+}
+
+/// Follow Bloodmpeg 3921a51 app/subs_tracks.blood:157–187 for indexed text reads.
+/// Keep the existing Nero marks when both representations exist. Commit the
+/// fallback only after all referenced packets have been read successfully.
+fn load_chapters(mut file: mp4read.TrackFile) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !file.chapters.is_empty() || file.chapter_tracks.is_empty() { return }
+    if file.chapter_tracks.len() != 1 { fail Error { detail: "multiple QuickTime chapter tracks" } }
+    let track = file.chapter_tracks[0]
+    if !std.bytes.eq(track.kind, b"text") && !std.bytes.eq(track.kind, b"tx3g") {
+        fail Error { detail: "unsupported QuickTime chapter sample type" }
+    }
+    let n = track.spans.len()
+    if n > 10000 || track.deltas.len() != n || !track.shifts.is_empty() {
+        fail Error { detail: "unsupported QuickTime chapter table" }
+    }
+    let clock = try { timeline.Timebase.new(track.scale, 1)? } catch {
+        timeline.Error.Timeline { detail } => fail Error { detail },
+    }
+    let marks = Vec.with_capacity<mp4read.TrackChapter>(n)
+    let tick: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..n {
+        let current = tick
+        tick = try { tick.checked_add(track.deltas[i])? } catch {
+            std.Overflow {} => fail Error { detail: "QuickTime chapter timestamp overflow" },
+        }
+        if current < track.start { continue }
+        let relative = current - track.start
+        if track.length != 0 && relative >= track.length { break }
+        let pts = relative.checked_add(track.wait) ?? std.u64.MAX
+        let ns = clock.frame_to_ns(pts)
+        if ns > std.i64.MAX.to_u64() { fail Error { detail: "QuickTime chapter $i time is out of range" } }
+        let span = track.spans[i]
+        if span.size > 64 * 1024 * 1024 - bytes { fail Error { detail: "QuickTime chapter track exceeds 64 MiB" } }
+        bytes += span.size
+        let data = try { file.bytes(span.at, span.size)? } catch {
+            mp4read.Error { at, reason } => fail Error { detail: "QuickTime chapter $i at byte $at: $reason" },
+            _ => ?,
+        }
+        marks.push(mp4read.TrackChapter { at: (ns + 50) / 100, title: chapter_title(data)? })
+    }
+    file.chapters = move marks
+}

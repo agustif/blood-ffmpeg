@@ -1,0 +1,58 @@
+namespace media.decode
+
+priv fn indexed_avc() -> mkvread.MkvTrack {
+    let frames: Vec<mkvread.MkvFrame> = []
+    for ns in [21000000u64, 141000000, 61000000, 101000000] {
+        frames.push(mkvread.MkvFrame {
+            at: frames.len() * 128, size: 128, time_ns: ns, duration_ns: 40000000
+            key: frames.is_empty(), discard_ns: 0
+        })
+    }
+    mkvread.MkvTrack {
+        number: 1, kind: 1, codec: "V_MPEG4/ISO/AVC", private: []
+        width: 160, height: 96, rate: 0, out_rate: 0, channels: 0, bit_depth: 0
+        default_ns: 40000000, delay_ns: 0, preroll_ns: 0, strip: [], uid: 1
+        language: "und", name: "", main: true, forced: false, frames: move frames
+    }
+}
+
+test "Matroska AVC ranks B-frames in original ticks despite a nonzero first timestamp" {
+    let t = indexed_avc()
+    let expected: Vec<u64> = [0, 3, 1, 2]
+    assert mkv_avc_slots(t)? == expected
+    t.frames[3].time_ns = t.frames[2].time_ns + 1
+    assert mkv_avc_slots(t)? == expected
+    t.frames[3].time_ns -= 1
+    assert (try mkv_avc_slots(t)) is .Err
+}
+
+test "Matroska AVC budgets restored packet headers before requesting any data" {
+    let t = indexed_avc()
+    t.strip = [0, 0, 0, 1]
+    t.frames[1].size = 16777216 - 4
+    assert mkv_avc_slots(t)?.len() == 4
+    t.frames[1].size += 1
+    assert (try mkv_avc_slots(t)) is .Err
+    t.frames[1].size = std.u64.MAX
+    assert (try mkv_avc_slots(t)) is .Err
+}
+
+test "Matroska AVC rejects unsupported trimming, block side data and invalid starting points" {
+    let t = indexed_avc()
+    t.delay_ns = 1
+    assert (try mkv_avc_slots(t)) is .Err
+    t.delay_ns = 0
+    t.preroll_ns = 1
+    assert (try mkv_avc_slots(t)) is .Err
+    t.preroll_ns = 0
+    t.frames[1].more_size = 1
+    assert (try mkv_avc_slots(t)) is .Err
+    t.frames[1].more_size = 0
+    t.frames[2].discard_ns = 1
+    assert (try mkv_avc_slots(t)) is .Err
+    t.frames[2].discard_ns = 0
+    t.frames[0].key = false
+    assert (try mkv_avc_slots(t)) is .Err
+    t.frames.clear()
+    assert (try mkv_avc_slots(t)) is .Err
+}
